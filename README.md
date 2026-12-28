@@ -735,7 +735,7 @@ The extraction process also removes generic or meaningless entities such as:
 
 <div align="center">
 
-<img width="100%" src="https://capsule-render.vercel.app/api?type=rect&color=0:020617,50:164E63,100:312E81&height=100&text=KNOWLEDGE%20%26%20FILES&fontSize=32&fontColor=FFFFFF"/>
+<img width="100%" src="https://capsule-render.vercel.app/api?type=rect&color=0:020617,50:164E63,100:312E81&height=100&text=KNOWLEDGE%20AND%20FILES&fontSize=32&fontColor=FFFFFF"/>
 
 ## Six Interfaces. One Connected Memory System.
 
