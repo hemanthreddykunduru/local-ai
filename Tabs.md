@@ -742,7 +742,6 @@ The extraction process also removes generic or meaningless entities such as:
 </div>
 
 ```mermaid
-```mermaid
 flowchart TB
 
     A["Agent Local Application"]
