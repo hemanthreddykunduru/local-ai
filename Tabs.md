@@ -742,6 +742,7 @@ The extraction process also removes generic or meaningless entities such as:
 </div>
 
 ```mermaid
+```mermaid
 flowchart TB
 
     A["Agent Local Application"]
@@ -763,21 +764,21 @@ flowchart TB
     H --> H1["Entity Directory"]
     I --> I1["Notification Controls"]
 
-    classDef root fill:#312E81,stroke:#A78BFA,color:#FFFFFF
-    classDef graph fill:#6D28D9,stroke:#C4B5FD,color:#FFFFFF
-    classDef files fill:#0E7490,stroke:#67E8F9,color:#FFFFFF
-    classDef facts fill:#047857,stroke:#6EE7B7,color:#FFFFFF
-    classDef vector fill:#1D4ED8,stroke:#93C5FD,color:#FFFFFF
-    classDef entities fill:#BE185D,stroke:#F9A8D4,color:#FFFFFF
-    classDef apps fill:#B45309,stroke:#FCD34D,color:#FFFFFF
+    classDef rootStyle fill:#312E81,stroke:#A78BFA,color:#FFFFFF
+    classDef graphStyle fill:#6D28D9,stroke:#C4B5FD,color:#FFFFFF
+    classDef filesStyle fill:#0E7490,stroke:#67E8F9,color:#FFFFFF
+    classDef factsStyle fill:#047857,stroke:#6EE7B7,color:#FFFFFF
+    classDef vectorStyle fill:#1D4ED8,stroke:#93C5FD,color:#FFFFFF
+    classDef entitiesStyle fill:#BE185D,stroke:#F9A8D4,color:#FFFFFF
+    classDef appsStyle fill:#B45309,stroke:#FCD34D,color:#FFFFFF
 
-    class A,B,C root
-    class D,D1 graph
-    class E,E1 files
-    class F,F1 facts
-    class G,G1 vector
-    class H,H1 entities
-    class I,I1 apps
+    class A,B,C rootStyle
+    class D,D1 graphStyle
+    class E,E1 filesStyle
+    class F,F1 factsStyle
+    class G,G1 vectorStyle
+    class H,H1 entitiesStyle
+    class I,I1 appsStyle
 ```
 
 ---
