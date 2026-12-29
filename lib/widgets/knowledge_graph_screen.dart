@@ -9,7 +9,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../config/notification_filter.dart';
 import '../memory/encryption_service.dart';
+import '../memory/background_process_controller.dart';
 import '../memory/kg_service.dart';
+import '../memory/knowledge_extractor.dart';
 import '../memory/local_embedder.dart';
 import '../memory/models.dart';
 import '../memory/notification_service.dart';
@@ -63,9 +65,14 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
 
   static const String _prefAutoEmbedKey = 'auto_embed_uploaded_files';
   static const String _prefAutoChunkKgKey = 'auto_chunk_embeddings_to_kg';
+  static const String _prefAutoSyncNotifKey = 'auto_sync_notifications';
 
   bool _autoEmbedUploads = false;
   bool _autoChunkToKg = false;
+  bool _autoSyncNotifications = false;
+  int _lastKnownFileCount = 0;
+  double? _processingProgress;
+  String? _activeProcessTab; // 'files' or 'embeddings'
   bool _notifPermissionGranted = false;
   bool _cancelKgProcessing = false;
   Set<String> _enabledAppIds = kMonitoredApps
@@ -81,6 +88,10 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
   @override
   void initState() {
     super.initState();
+    _syncFromBackgroundController();
+    BackgroundProcessController.instance.addListener(
+      _syncFromBackgroundController,
+    );
     _loadPrefsAndNotifStatus();
     _loadAll();
     // Poll every 4 seconds while this screen is open so new WhatsApp/SMS/Gmail/
@@ -91,8 +102,35 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
     );
   }
 
+  void _syncFromBackgroundController() {
+    if (!mounted) return;
+    final proc = BackgroundProcessController.instance;
+    if (proc.isKgOrEmbeddingBusy) {
+      setState(() {
+        _isProcessing = true;
+        _activeProcessTab = proc.activeTab;
+        _processingProgress = proc.progress;
+        if (proc.statusMessage != null) {
+          _statusMessage = proc.statusMessage;
+        }
+      });
+    } else if (_isProcessing && !proc.isKgOrEmbeddingBusy) {
+      setState(() {
+        _isProcessing = false;
+        _activeProcessTab = null;
+        _processingProgress = null;
+        if (proc.statusMessage != null) {
+          _statusMessage = proc.statusMessage;
+        }
+      });
+    }
+  }
+
   @override
   void dispose() {
+    BackgroundProcessController.instance.removeListener(
+      _syncFromBackgroundController,
+    );
     _liveNotifTimer?.cancel();
     _excludedWordController.dispose();
     super.dispose();
@@ -143,12 +181,26 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
     setState(() {
       _autoEmbedUploads = prefs.getBool(_prefAutoEmbedKey) ?? false;
       _autoChunkToKg = prefs.getBool(_prefAutoChunkKgKey) ?? false;
+      _autoSyncNotifications = prefs.getBool(_prefAutoSyncNotifKey) ?? false;
       _notifPermissionGranted = granted;
       _enabledAppIds = enabledApps;
       _allApps = merged;
       _excludedWords = excludedWords;
       _exclusionRules = exclusionRules;
     });
+  }
+
+  Future<void> _setAutoSyncNotifications(bool value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_prefAutoSyncNotifKey, value);
+    if (!mounted) return;
+    setState(() {
+      _autoSyncNotifications = value;
+      _lastKnownFileCount = _pendingFiles.length;
+    });
+    if (value && _notifPermissionGranted && !_isProcessing) {
+      await _syncNotifications();
+    }
   }
 
   Future<void> _toggleMonitoredApp(String appId, bool enabled) async {
@@ -180,11 +232,19 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
 
   void _requestCancel() {
     if (!_isProcessing) return;
+    if (!_isProcessing &&
+        !BackgroundProcessController.instance.isKgOrEmbeddingBusy) {
+      return;
+    }
+    BackgroundProcessController.instance.requestCancel();
     setState(() {
       _cancelKgProcessing = true;
       _isProcessing = false;
+      _activeProcessTab = null;
+      _processingProgress = null;
       _statusMessage = 'Stopped.';
     });
+    BackgroundProcessController.instance.finish(finalMessage: 'Stopped.');
   }
 
   Future<void> _autoProcessAllPendingToEmbeddings() async {
@@ -310,16 +370,30 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
         storage.listFailedFiles(),
       ]);
       if (!mounted) return;
+      final nextPending = results[5] as List<File>;
+      final prevCount = _lastKnownFileCount;
+      final newCount = nextPending.length;
+      final shouldAutoSync =
+          _autoSyncNotifications &&
+          _notifPermissionGranted &&
+          !_isProcessing &&
+          prevCount > 0 &&
+          newCount > prevCount;
+      _lastKnownFileCount = newCount;
+
       setState(() {
         _entities = results[0] as List<MemoryEntity>;
         _relationships = results[1] as List<MemoryRelationship>;
         _facts = results[2] as List<MemoryFact>;
         _embeddings = results[3] as List<MemoryEmbedding>;
         _sources = results[4] as List<MemorySource>;
-        _pendingFiles = results[5] as List<File>;
+        _pendingFiles = nextPending;
         _failedFiles = results[6] as List<File>;
         _isLoading = false;
       });
+      if (shouldAutoSync) {
+        unawaited(_syncNotificationsSilent());
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -365,182 +439,362 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
     }
   }
 
-  Future<void> _handleManualProcessFileToKg(File file) async {
-    final filename = p.basename(file.path);
-    final subjectCtrl = TextEditingController();
-    final predicateCtrl = TextEditingController();
-    final objectCtrl = TextEditingController();
-    final factCtrl = TextEditingController();
+  Future<ExtractedKnowledge?> _showManualKgReviewDialog({
+    required String title,
+    required String subtitle,
+    required String text,
+  }) async {
+    final initial = KnowledgeExtractor.extractWithRules(text);
+    final entities = List<ExtractedEntity>.from(initial.entities);
+    final rels = List<ExtractedRelationship>.from(initial.relationships);
+
     const knownTypes = [
+      'concept',
       'person',
       'project',
       'organization',
       'location',
       'date',
+      'money',
       'role',
       'technology',
-      'concept',
+      'event',
+      'product',
     ];
-    var subjectType = 'person';
-    var objectType = 'concept';
 
-    final saved = await showDialog<bool>(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          title: Text('Manual KG Entry ($filename)'),
-          content: SingleChildScrollView(
-            child: Column(
+    Future<ExtractedEntity?> editEntityDialog(ExtractedEntity? existing) async {
+      final nameCtrl = TextEditingController(text: existing?.name ?? '');
+      var type = existing?.type ?? 'concept';
+      if (!knownTypes.contains(type)) type = 'concept';
+      final result = await showDialog<ExtractedEntity>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setS) => AlertDialog(
+            title: Text(existing == null ? 'Add Entity' : 'Edit Entity'),
+            content: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
                 TextField(
-                  controller: subjectCtrl,
+                  controller: nameCtrl,
+                  autofocus: true,
                   decoration: const InputDecoration(
-                    labelText: 'Entity 1 (Subject)',
-                    hintText: 'e.g. Rahul',
-                    border: OutlineInputBorder(),
+                    labelText: 'Entity Name *',
+                    isDense: true,
                   ),
                 ),
-                const SizedBox(height: 8),
+                const SizedBox(height: 10),
                 DropdownButtonFormField<String>(
-                  initialValue: subjectType,
+                  initialValue: type,
                   decoration: const InputDecoration(
-                    labelText: 'Entity 1 Type',
-                    border: OutlineInputBorder(),
+                    labelText: 'Type',
+                    isDense: true,
                   ),
                   items: [
                     for (final t in knownTypes)
                       DropdownMenuItem(value: t, child: Text(t)),
                   ],
                   onChanged: (v) {
-                    if (v != null) setDialogState(() => subjectType = v);
+                    if (v != null) setS(() => type = v);
                   },
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: predicateCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'Relationship',
-                    hintText: 'e.g. works on',
-                    border: OutlineInputBorder(),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: objectCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'Entity 2 (Object)',
-                    hintText: 'e.g. Project Alpha',
-                    border: OutlineInputBorder(),
-                  ),
-                ),
-                const SizedBox(height: 8),
-                DropdownButtonFormField<String>(
-                  initialValue: objectType,
-                  decoration: const InputDecoration(
-                    labelText: 'Entity 2 Type',
-                    border: OutlineInputBorder(),
-                  ),
-                  items: [
-                    for (final t in knownTypes)
-                      DropdownMenuItem(value: t, child: Text(t)),
-                  ],
-                  onChanged: (v) {
-                    if (v != null) setDialogState(() => objectType = v);
-                  },
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: factCtrl,
-                  minLines: 2,
-                  maxLines: 3,
-                  decoration: const InputDecoration(
-                    labelText: 'Optional fact sentence',
-                    border: OutlineInputBorder(),
-                  ),
                 ),
               ],
             ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  final n = nameCtrl.text.trim();
+                  if (n.isEmpty) return;
+                  Navigator.of(ctx).pop(ExtractedEntity(name: n, type: type));
+                },
+                child: const Text('Save'),
+              ),
+            ],
+          ),
+        ),
+      );
+      nameCtrl.dispose();
+      return result;
+    }
+
+    Future<ExtractedRelationship?> editRelDialog(
+      ExtractedRelationship? existing,
+    ) async {
+      final sCtrl = TextEditingController(text: existing?.subject ?? '');
+      final pCtrl = TextEditingController(
+        text: existing?.predicate ?? 'related to',
+      );
+      final oCtrl = TextEditingController(text: existing?.object ?? '');
+      final result = await showDialog<ExtractedRelationship>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(
+            existing == null ? 'Add Relationship' : 'Edit Relationship',
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: sCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Subject *',
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: pCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Predicate *',
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: oCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Object *',
+                  isDense: true,
+                ),
+              ),
+            ],
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.of(context).pop(false),
+              onPressed: () => Navigator.of(ctx).pop(),
               child: const Text('Cancel'),
             ),
             FilledButton(
               onPressed: () {
-                if (subjectCtrl.text.trim().isEmpty ||
-                    predicateCtrl.text.trim().isEmpty ||
-                    objectCtrl.text.trim().isEmpty) {
-                  return;
-                }
-                Navigator.of(context).pop(true);
+                final s = sCtrl.text.trim();
+                final pred = pCtrl.text.trim();
+                final o = oCtrl.text.trim();
+                if (s.isEmpty || pred.isEmpty || o.isEmpty) return;
+                Navigator.of(ctx).pop(
+                  ExtractedRelationship(subject: s, predicate: pred, object: o),
+                );
               },
+              child: const Text('Save'),
+            ),
+          ],
+        ),
+      );
+      sCtrl.dispose();
+      pCtrl.dispose();
+      oCtrl.dispose();
+      return result;
+    }
+
+    return showDialog<ExtractedKnowledge>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) => AlertDialog(
+          title: Text(title),
+          content: SizedBox(
+            width: 440,
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(subtitle, style: Theme.of(ctx).textTheme.labelSmall),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Text(
+                        'Entities (${entities.length})',
+                        style: Theme.of(ctx).textTheme.titleSmall
+                            ?.copyWith(fontWeight: FontWeight.bold),
+                      ),
+                      const Spacer(),
+                      TextButton.icon(
+                        onPressed: () async {
+                          final added = await editEntityDialog(null);
+                          if (added != null) setS(() => entities.add(added));
+                        },
+                        icon: const Icon(Icons.add, size: 16),
+                        label: const Text('Add'),
+                      ),
+                    ],
+                  ),
+                  if (entities.isEmpty)
+                    const Text(
+                      'No entities detected. Tap Add to create one.',
+                      style: TextStyle(fontSize: 12),
+                    )
+                  else
+                    for (var i = 0; i < entities.length; i++)
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(entities[i].name),
+                        subtitle: Text(entities[i].type),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            IconButton(
+                              icon: const Icon(Icons.edit_outlined, size: 18),
+                              onPressed: () async {
+                                final updated = await editEntityDialog(
+                                  entities[i],
+                                );
+                                if (updated != null) {
+                                  setS(() => entities[i] = updated);
+                                }
+                              },
+                            ),
+                            IconButton(
+                              icon: const Icon(Icons.delete_outline, size: 18),
+                              onPressed: () => setS(() => entities.removeAt(i)),
+                            ),
+                          ],
+                        ),
+                      ),
+                  const Divider(height: 16),
+                  Row(
+                    children: [
+                      Text(
+                        'Relationships (${rels.length})',
+                        style: Theme.of(ctx).textTheme.titleSmall
+                            ?.copyWith(fontWeight: FontWeight.bold),
+                      ),
+                      const Spacer(),
+                      TextButton.icon(
+                        onPressed: () async {
+                          final added = await editRelDialog(null);
+                          if (added != null) setS(() => rels.add(added));
+                        },
+                        icon: const Icon(Icons.add, size: 16),
+                        label: const Text('Add'),
+                      ),
+                    ],
+                  ),
+                  if (rels.isEmpty)
+                    const Text(
+                      'No relationships detected. Tap Add to create one.',
+                      style: TextStyle(fontSize: 12),
+                    )
+                  else
+                    for (var i = 0; i < rels.length; i++)
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(
+                          '${rels[i].subject} — ${rels[i].predicate} → ${rels[i].object}',
+                          style: const TextStyle(fontSize: 12.5),
+                        ),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            IconButton(
+                              icon: const Icon(Icons.edit_outlined, size: 18),
+                              onPressed: () async {
+                                final updated = await editRelDialog(rels[i]);
+                                if (updated != null) {
+                                  setS(() => rels[i] = updated);
+                                }
+                              },
+                            ),
+                            IconButton(
+                              icon: const Icon(Icons.delete_outline, size: 18),
+                              onPressed: () => setS(() => rels.removeAt(i)),
+                            ),
+                          ],
+                        ),
+                      ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: (entities.isEmpty && rels.isEmpty)
+                  ? null
+                  : () {
+                      final facts = [
+                        for (final r in rels)
+                          ExtractedFact(
+                            entity: r.subject,
+                            attribute: r.predicate,
+                            value: r.object,
+                            statement:
+                                '${r.subject} ${r.predicate} ${r.object}.',
+                          ),
+                      ];
+                      Navigator.of(ctx).pop(
+                        ExtractedKnowledge(
+                          entities: entities,
+                          relationships: rels,
+                          facts: facts,
+                        ),
+                      );
+                    },
               child: const Text('Save to KG'),
             ),
           ],
         ),
       ),
     );
+  }
 
-    if (saved == true) {
-      try {
-        final now = DateTime.now().toIso8601String();
-        final subj = subjectCtrl.text.trim();
-        final pred = predicateCtrl.text.trim();
-        final obj = objectCtrl.text.trim();
-        final statement = factCtrl.text.trim().isNotEmpty
-            ? factCtrl.text.trim()
-            : '$subj $pred $obj.';
+  Future<void> _handleManualProcessFileToKg(File file) async {
+    final filename = p.basename(file.path);
+    String body = '';
+    String timestamp = DateTime.now().toIso8601String();
+    String eventId = 'MANUAL_${DateTime.now().millisecondsSinceEpoch}';
+    String source = 'Manual KG';
+    try {
+      final plaintext = await widget.kgService.storageManager.readDecryptedFile(
+        file,
+      );
+      final parsed = MemoryStorageManager.parseDataFile(plaintext, filename);
+      body = parsed.body;
+      timestamp = parsed.timestamp;
+      eventId = parsed.eventId;
+      source = parsed.source;
+    } catch (_) {}
 
-        final knowledge = ExtractedKnowledge(
-          entities: [
-            ExtractedEntity(name: subj, type: subjectType),
-            ExtractedEntity(name: obj, type: objectType),
-          ],
-          relationships: [
-            ExtractedRelationship(subject: subj, predicate: pred, object: obj),
-          ],
-          facts: [
-            ExtractedFact(
-              entity: subj,
-              attribute: pred,
-              value: obj,
-              statement: statement,
-            ),
-          ],
-        );
+    if (!mounted) return;
+    final knowledge = await _showManualKgReviewDialog(
+      title: 'Manual KG ($filename)',
+      subtitle: 'Auto-detected from file • Edit, remove, or add items',
+      text: body,
+    );
+    if (knowledge == null) return;
 
-        await widget.kgService.database.saveExtractedKnowledge(
-          knowledge: knowledge,
-          sourceFile: ParsedDataFile(
-            eventId: 'MANUAL_${DateTime.now().millisecondsSinceEpoch}',
-            timestamp: now,
-            source: 'Manual KG',
-            body: statement,
-            filename: filename,
-          ),
-          contentHash: statement.toLowerCase(),
-        );
-        if (await file.exists()) await file.delete();
-        if (!mounted) return;
-        setState(() {
-          _statusMessage =
-              'Saved manual entity & relationship from "$filename" (file deleted).';
-        });
-        await _loadAll();
-      } catch (e) {
-        if (!mounted) return;
-        setState(() {
-          _statusMessage = 'Failed saving manual KG entry: $e';
-        });
-      }
+    try {
+      await widget.kgService.database.saveExtractedKnowledge(
+        knowledge: knowledge,
+        sourceFile: ParsedDataFile(
+          eventId: eventId,
+          timestamp: timestamp,
+          source: source,
+          body: body,
+          filename: filename,
+        ),
+        contentHash: EncryptionService.sha256Hex(body),
+      );
+      if (await file.exists()) await file.delete();
+      if (!mounted) return;
+      setState(() {
+        _statusMessage =
+            'Saved ${knowledge.entities.length} entities & '
+            '${knowledge.relationships.length} links from "$filename" (file deleted).';
+      });
+      await _loadAll();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _statusMessage = 'Failed saving manual KG entry: $e';
+      });
     }
-
-    subjectCtrl.dispose();
-    predicateCtrl.dispose();
-    objectCtrl.dispose();
-    factCtrl.dispose();
   }
 
   Future<void> _handleProcessFileToKg(File file) async {
@@ -557,40 +811,69 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
     final name = p.basename(file.path);
     setState(() {
       _isProcessing = true;
+      _activeProcessTab = 'files';
+      _processingProgress = 0.0;
       _cancelKgProcessing = false;
       _statusMessage = 'Extracting "$name" into Knowledge Graph...';
     });
+    BackgroundProcessController.instance.start(
+      kind: BackgroundProcessKind.kgLlm,
+      activeTab: 'files',
+      statusMessage: 'Extracting "$name" into Knowledge Graph...',
+      progress: 0.0,
+    );
 
     try {
       final result = await widget.kgService.processSingleFileToKg(
         file,
         runLlm: widget.onRunExtraction,
         runInFileSession: widget.onRunInFileSession,
-        isCancelled: () => _cancelKgProcessing,
+        isCancelled: () =>
+            _cancelKgProcessing ||
+            BackgroundProcessController.instance.cancelRequested,
         onStatus: (status) {
+          BackgroundProcessController.instance.update(statusMessage: status);
           if (!mounted || _cancelKgProcessing) return;
           setState(() => _statusMessage = status);
         },
+        onProgress: (current, total) {
+          if (total <= 0) return;
+          final p = current / total;
+          BackgroundProcessController.instance.update(progress: p);
+          if (!mounted || _cancelKgProcessing) return;
+          setState(() => _processingProgress = p);
+        },
       );
+      final wasCancelled =
+          _cancelKgProcessing ||
+          BackgroundProcessController.instance.cancelRequested;
+      final finalMsg = wasCancelled
+          ? 'Stopped.'
+          : result.isDuplicate
+          ? '"$name" was a duplicate and has been deleted.'
+          : 'Added +${result.entitiesAdded} entities, '
+                '+${result.relationshipsAdded} links, '
+                '+${result.factsAdded} facts from "$name" (file deleted).';
+      BackgroundProcessController.instance.finish(finalMessage: finalMsg);
       if (!mounted) return;
-      final wasCancelled = _cancelKgProcessing;
       setState(() {
         _isProcessing = false;
+        _activeProcessTab = null;
+        _processingProgress = null;
         _cancelKgProcessing = false;
-        _statusMessage = wasCancelled
-            ? 'Stopped.'
-            : result.isDuplicate
-            ? '"$name" was a duplicate and has been deleted.'
-            : 'Added +${result.entitiesAdded} entities, '
-                  '+${result.relationshipsAdded} links, '
-                  '+${result.factsAdded} facts from "$name" (file deleted).';
+        _statusMessage = finalMsg;
       });
     } catch (e) {
+      final finalMsg = 'Failed processing "$name" to KG: $e';
+      BackgroundProcessController.instance.finish(finalMessage: finalMsg);
       if (!mounted) return;
       setState(() {
         _isProcessing = false;
+        _activeProcessTab = null;
+        _processingProgress = null;
         _cancelKgProcessing = false;
         _statusMessage = 'Failed processing "$name" to KG: $e';
+        _statusMessage = finalMsg;
       });
     }
     await _loadAll();
@@ -1068,13 +1351,47 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
                 child: Row(
                   children: [
                     if (_isProcessing)
-                      const Padding(
-                        padding: EdgeInsets.only(right: 8),
-                        child: SizedBox(
-                          width: 14,
-                          height: 14,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        ),
+                      Padding(
+                        padding: const EdgeInsets.only(right: 10),
+                        child: _processingProgress != null
+                            ? SizedBox(
+                                width: 38,
+                                height: 38,
+                                child: Stack(
+                                  alignment: Alignment.center,
+                                  children: [
+                                    CircularProgressIndicator(
+                                      value: _processingProgress!.clamp(
+                                        0.0,
+                                        1.0,
+                                      ),
+                                      strokeWidth: 3.5,
+                                      valueColor: AlwaysStoppedAnimation<Color>(
+                                        _progressColor(_processingProgress!),
+                                      ),
+                                      backgroundColor:
+                                          colorScheme.surfaceContainerHighest,
+                                    ),
+                                    Text(
+                                      '${(_processingProgress! * 100).round()}%',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .labelSmall
+                                          ?.copyWith(
+                                            fontSize: 9,
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                    ),
+                                  ],
+                                ),
+                              )
+                            : const SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              ),
                       ),
                     Expanded(
                       child: Text(
@@ -1454,7 +1771,62 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
   }
 
   Future<void> _handleBatchFilesToKg(List<File> files) async {
+    if (_isProcessing || files.isEmpty) return;
+
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Process ${files.length} File(s) to KG'),
+        content: const Text(
+          'How do you want to extract entities and relationships from the selected files?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Cancel'),
+          ),
+          OutlinedButton.icon(
+            onPressed: () => Navigator.of(context).pop('manual'),
+            icon: const Icon(Icons.edit_note),
+            label: const Text('Manual'),
+          ),
+          FilledButton.icon(
+            onPressed: widget.canProcess
+                ? () => Navigator.of(context).pop('llm')
+                : null,
+            icon: const Icon(Icons.auto_awesome),
+            label: const Text('Use LLM'),
+          ),
+        ],
+      ),
+    );
+
+    if (choice == 'manual') {
+      setState(() {
+        _isProcessing = true;
+        _activeProcessTab = 'files';
+      });
+      try {
+        for (final file in files) {
+          if (!mounted) break;
+          await _handleManualProcessFileToKg(file);
+        }
+      } finally {
+        if (mounted) {
+          setState(() {
+            _isProcessing = false;
+            _activeProcessTab = null;
+            _selectedFilePaths.clear();
+            _isFileSelectionMode = false;
+          });
+        }
+      }
+      return;
+    }
+
+    if (choice != 'llm') return;
     if (!widget.canProcess) {
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Wait until the LLM finishes loading first.'),
@@ -1462,20 +1834,28 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
       );
       return;
     }
-    if (_isProcessing || files.isEmpty) return;
 
     setState(() {
       _isProcessing = true;
+      _activeProcessTab = 'files';
+      _processingProgress = 0.0;
       _cancelKgProcessing = false;
       _statusMessage = 'Processing ${files.length} selected file(s) to KG...';
     });
+    BackgroundProcessController.instance.start(
+      kind: BackgroundProcessKind.kgLlm,
+      activeTab: 'files',
+      statusMessage: 'Processing ${files.length} selected file(s) to KG...',
+      progress: 0.0,
+    );
 
     var processed = 0;
     var failed = 0;
     var entities = 0;
     var rels = 0;
     var facts = 0;
-    for (final file in files) {
+    for (var i = 0; i < files.length; i++) {
+      final file = files[i];
       if (_cancelKgProcessing) break;
       try {
         final res = await widget.kgService.processSingleFileToKg(
@@ -1495,6 +1875,10 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
         processed++;
       } catch (_) {
         failed++;
+      } finally {
+        if (mounted) {
+          setState(() => _processingProgress = (i + 1) / files.length);
+        }
       }
     }
 
@@ -1502,6 +1886,8 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
     final wasCancelled = _cancelKgProcessing;
     setState(() {
       _isProcessing = false;
+      _activeProcessTab = null;
+      _processingProgress = null;
       _cancelKgProcessing = false;
       _selectedFilePaths.clear();
       _isFileSelectionMode = false;
@@ -1511,6 +1897,7 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
                 '(+$entities entities, +$rels links, +$facts facts'
                 '${failed > 0 ? ', $failed failed' : ''}).';
     });
+    BackgroundProcessController.instance.finish(finalMessage: _statusMessage);
     await _loadAll();
   }
 
@@ -1927,12 +2314,97 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
     controller.dispose();
   }
 
+  static Color _progressColor(double progress) {
+    final p = progress.clamp(0.0, 1.0);
+    if (p < 0.33) {
+      return Color.lerp(Colors.red, Colors.orange, p / 0.33)!;
+    } else if (p < 0.66) {
+      return Color.lerp(Colors.orange, Colors.amber, (p - 0.33) / 0.33)!;
+    }
+    return Color.lerp(Colors.amber, Colors.green, (p - 0.66) / 0.34)!;
+  }
+
   Future<void> _handleSelectedEmbeddingsToKg() async {
     final selectedChunks = _embeddings
         .where((e) => e.id != null && _selectedEmbeddingIds.contains(e.id))
         .toList();
     if (selectedChunks.isEmpty) return;
-    await _processChunksToKg(selectedChunks);
+
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Add ${selectedChunks.length} Chunk(s) to KG'),
+        content: const Text(
+          'How do you want to extract entities and relationships from the selected chunks?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Cancel'),
+          ),
+          OutlinedButton.icon(
+            onPressed: () => Navigator.of(context).pop('manual'),
+            icon: const Icon(Icons.edit_note),
+            label: const Text('Manual'),
+          ),
+          FilledButton.icon(
+            onPressed: widget.canProcess
+                ? () => Navigator.of(context).pop('llm')
+                : null,
+            icon: const Icon(Icons.auto_awesome),
+            label: const Text('Use LLM'),
+          ),
+        ],
+      ),
+    );
+
+    if (choice == 'llm') {
+      await _processChunksToKg(selectedChunks);
+    } else if (choice == 'manual') {
+      await _handleManualChunksToKg(selectedChunks);
+    }
+  }
+
+  Future<void> _handleManualChunksToKg(List<MemoryEmbedding> chunks) async {
+    if (chunks.isEmpty) return;
+    final first = chunks.first;
+    final filename = first.filename;
+    final timestamp = first.timestamp;
+    final content = chunks.map((c) => c.content).join('\n\n');
+
+    final knowledge = await _showManualKgReviewDialog(
+      title: 'Manual KG ($filename)',
+      subtitle:
+          '${chunks.length} chunk(s) • $timestamp • Edit, remove, or add items',
+      text: content,
+    );
+    if (knowledge == null) return;
+
+    final sourceFile = ParsedDataFile(
+      eventId: first.sourceEventId,
+      timestamp: timestamp,
+      source: first.sourceName,
+      body: content,
+      filename: filename,
+    );
+    await widget.kgService.database.saveExtractedKnowledge(
+      knowledge: knowledge,
+      sourceFile: sourceFile,
+      contentHash: first.contentHash,
+    );
+    for (final c in chunks) {
+      if (c.id != null) await widget.kgService.database.deleteEmbedding(c.id!);
+    }
+    if (mounted) {
+      setState(() {
+        _selectedEmbeddingIds.clear();
+        _isEmbeddingSelectionMode = false;
+        _statusMessage =
+            'Saved ${knowledge.entities.length} entities & '
+            '${knowledge.relationships.length} links from "$filename" (${chunks.length} chunk(s)).';
+      });
+      await _loadAll();
+    }
   }
 
   Future<void> _processChunksToKg(List<MemoryEmbedding> chunksToProcess) async {
@@ -1948,10 +2420,19 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
 
     setState(() {
       _isProcessing = true;
+      _activeProcessTab = 'embeddings';
+      _processingProgress = 0.0;
       _cancelKgProcessing = false;
       _statusMessage =
-          'Extracting ${chunksToProcess.length} chunk(s) to KG (readonly)...';
+          'Extracting ${chunksToProcess.length} chunk(s) to KG (same LLM thread per file)...';
     });
+    BackgroundProcessController.instance.start(
+      kind: BackgroundProcessKind.kgLlm,
+      activeTab: 'embeddings',
+      statusMessage:
+          'Extracting ${chunksToProcess.length} chunk(s) to KG (same LLM thread per file)...',
+      progress: 0.0,
+    );
 
     final result = await widget.kgService.processEmbeddingChunksToKg(
       chunksToProcess,
@@ -1962,11 +2443,20 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
         if (!mounted) return;
         setState(() => _statusMessage = status);
       },
+      onProgress: (current, total) {
+        if (total <= 0) return;
+        final p = current / total;
+        BackgroundProcessController.instance.update(progress: p);
+        if (!mounted) return;
+        setState(() => _processingProgress = p);
+      },
     );
 
     if (!mounted) return;
     setState(() {
       _isProcessing = false;
+      _activeProcessTab = null;
+      _processingProgress = null;
       _cancelKgProcessing = false;
       _selectedEmbeddingIds.clear();
       _isEmbeddingSelectionMode = false;
@@ -1978,6 +2468,7 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
           '+${result.factsAdded} facts'
           '${result.errors.isNotEmpty ? ' (${result.errors.length} failed)' : ''}.';
     });
+    BackgroundProcessController.instance.finish(finalMessage: _statusMessage);
     await _loadAll();
   }
 
@@ -2043,7 +2534,7 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
                     label: Text(allSelected ? 'Deselect All' : 'Select All'),
                   ),
                 const Spacer(),
-                if (_isProcessing)
+                if (_isProcessing && _activeProcessTab == 'embeddings')
                   FilledButton.icon(
                     style: FilledButton.styleFrom(
                       backgroundColor: Theme.of(context).colorScheme.error,
@@ -2056,7 +2547,9 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
                 else ...[
                   FilledButton.icon(
                     onPressed:
-                        (_selectedEmbeddingIds.isNotEmpty && widget.canProcess)
+                        (!_isProcessing &&
+                            _selectedEmbeddingIds.isNotEmpty &&
+                            widget.canProcess)
                         ? _handleSelectedEmbeddingsToKg
                         : null,
                     icon: const Icon(Icons.hub_outlined, size: 16),
@@ -2448,12 +2941,26 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
               title: const Text('Notification Capture'),
               subtitle: Text(
                 _notifPermissionGranted
-                    ? 'Active — live syncing enabled apps'
+                    ? (_autoSyncNotifications
+                          ? 'Auto-sync ON ($_lastKnownFileCount files)'
+                          : 'Active — manual sync only')
                     : 'Grant access to capture notifications',
               ),
-              trailing: FilledButton.tonal(
-                onPressed: _syncNotifications,
-                child: Text(_notifPermissionGranted ? 'Sync' : 'Allow'),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Switch(
+                    value: _autoSyncNotifications,
+                    activeTrackColor: Colors.green,
+                    activeThumbColor: Colors.white,
+                    onChanged: _setAutoSyncNotifications,
+                  ),
+                  const SizedBox(width: 4),
+                  FilledButton.tonal(
+                    onPressed: _syncNotifications,
+                    child: Text(_notifPermissionGranted ? 'Sync' : 'Allow'),
+                  ),
+                ],
               ),
             ),
           ),

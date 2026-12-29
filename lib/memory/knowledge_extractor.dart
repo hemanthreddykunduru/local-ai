@@ -187,6 +187,180 @@ JSON:
     return result;
   }
 
+  /// Deterministic rule/code-based extractor that pre-generates entities,
+  /// relationships, and facts directly from [text] without calling an LLM.
+  /// Used to pre-populate the Manual KG review dialog so the user can edit,
+  /// remove, or add items before saving.
+  static ExtractedKnowledge extractWithRules(String text) {
+    final entities = <ExtractedEntity>[];
+    final seenEntities = <String>{};
+
+    void addEntity(String rawName, String type) {
+      final name = rawName
+          .trim()
+          .replaceAll(RegExp(r'''^["'\(\[]+|["'\)\],.:;!?]+$'''), '')
+          .trim();
+      final lower = name.toLowerCase();
+      if (name.length < 2 ||
+          name.length > 48 ||
+          name.split(RegExp(r'\s+')).length > 5 ||
+          _ignoredEntityNames.contains(lower)) {
+        return;
+      }
+      if (seenEntities.add(lower)) {
+        entities.add(ExtractedEntity(name: name, type: type));
+      }
+    }
+
+    // 1. Dates
+    final dateRe = RegExp(
+      r'\b(\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?(?:\s+\d{4})?|\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4})\b',
+      caseSensitive: false,
+    );
+    for (final m in dateRe.allMatches(text)) {
+      addEntity(m.group(0)!, 'date');
+    }
+
+    // 2. Currency / amounts
+    final moneyRe = RegExp(
+      r'(?:Rs\.?|INR|USD|\$|€|£)\s?\d[\d,]*(?:\.\d+)?',
+      caseSensitive: false,
+    );
+    for (final m in moneyRe.allMatches(text)) {
+      addEntity(m.group(0)!, 'money');
+    }
+
+    // 3. Proper noun phrases (1-3 capitalized words)
+    final orgHints = RegExp(
+      r'\b(Inc|Ltd|LLC|Corp|Company|University|College|School|Bank|Hospital|Institute|Technologies|Systems|Labs|Group)\b',
+      caseSensitive: false,
+    );
+    final projHints = RegExp(r'\b(Project|App|Platform|System|Model)\b');
+    final propRe = RegExp(r'\b([A-Z][a-zA-Z0-9]+(?:\s+[A-Z][a-zA-Z0-9]+){0,2})\b');
+    const stopStarts = {
+      'The', 'This', 'That', 'These', 'Those', 'When', 'Where', 'What',
+      'Who', 'Why', 'How', 'And', 'But', 'For', 'With', 'From', 'Into',
+      'After', 'Before', 'About', 'Also', 'Very', 'Some', 'Many', 'All',
+      'Yes', 'No', 'Not', 'Please', 'Hello', 'Hey', 'Hi', 'Note', 'Task',
+      'Event', 'Source', 'Message', 'Sender', 'Subject', 'Today', 'Tomorrow',
+    };
+    for (final m in propRe.allMatches(text)) {
+      final phrase = m.group(1)!.trim();
+      final firstWord = phrase.split(RegExp(r'\s+')).first;
+      if (stopStarts.contains(firstWord) && !phrase.contains(' ')) continue;
+      final type = orgHints.hasMatch(phrase)
+          ? 'organization'
+          : projHints.hasMatch(phrase)
+          ? 'project'
+          : 'concept';
+      addEntity(phrase, type);
+    }
+
+    // 4. Key-value lines like "Name: Rahul", "City: Hyderabad"
+    final kvRe = RegExp(
+      r'^([A-Za-z][A-Za-z\s]{1,22}):\s*([^\n]{2,48})$',
+      multiLine: true,
+    );
+    final relationships = <ExtractedRelationship>[];
+    final seenRels = <String>{};
+    void addRel(String s, String p, String o) {
+      final sub = s.trim();
+      final pred = p.trim();
+      final obj = o.trim();
+      if (sub.length < 2 || obj.length < 2 || pred.isEmpty) return;
+      if (sub.toLowerCase() == obj.toLowerCase()) return;
+      if (_ignoredEntityNames.contains(sub.toLowerCase()) ||
+          _ignoredEntityNames.contains(obj.toLowerCase())) {
+        return;
+      }
+      final key = '${sub.toLowerCase()}|${pred.toLowerCase()}|${obj.toLowerCase()}';
+      if (seenRels.add(key)) {
+        relationships.add(
+          ExtractedRelationship(subject: sub, predicate: pred, object: obj),
+        );
+      }
+    }
+
+    for (final m in kvRe.allMatches(text)) {
+      final k = m.group(1)!.trim();
+      final v = m.group(2)!.trim();
+      if (k.toLowerCase() == 'source' ||
+          k.toLowerCase() == 'event' ||
+          k.toLowerCase() == 'timestamp') {
+        continue;
+      }
+      addEntity(k, 'concept');
+      addEntity(v, 'concept');
+      addRel(k, 'is', v);
+    }
+
+    // 5. Simple verb-phrase triples within sentences
+    const predicates = [
+      'works on', 'works at', 'lives in', 'located in', 'belongs to',
+      'reports to', 'created by', 'built by', 'managed by', 'owned by',
+      'launched on', 'launches on', 'started on', 'deadline is', 'depends on',
+      'part of', 'member of', 'friend of', 'married to', 'studied at',
+      'uses', 'builds', 'creates', 'owns', 'leads', 'manages', 'knows',
+      'likes', 'wants', 'needs', 'has', 'is',
+    ];
+    final sentences = text.split(RegExp(r'[\n.!?]+'));
+    for (final rawSentence in sentences) {
+      final sentence = rawSentence.trim();
+      if (sentence.length < 6) continue;
+      final lower = sentence.toLowerCase();
+
+      var matchedVerb = false;
+      for (final pred in predicates) {
+        final idx = lower.indexOf(' $pred ');
+        if (idx <= 1) continue;
+        final left = sentence.substring(0, idx).trim();
+        final right = sentence.substring(idx + pred.length + 2).trim();
+        final leftParts = left.split(RegExp(r'\s+'));
+        final rightParts = right.split(RegExp(r'\s+'));
+        final subj = leftParts.length > 3
+            ? leftParts.sublist(leftParts.length - 3).join(' ')
+            : left;
+        final obj = rightParts.length > 3
+            ? rightParts.sublist(0, 3).join(' ')
+            : right;
+        if (subj.length >= 2 && obj.length >= 2) {
+          addEntity(subj, 'concept');
+          addEntity(obj, 'concept');
+          addRel(subj, pred, obj);
+          matchedVerb = true;
+          break;
+        }
+      }
+
+      // If no verb matched, link entities mentioned in the same sentence
+      if (!matchedVerb) {
+        final present = entities
+            .where((e) => lower.contains(e.name.toLowerCase()))
+            .toList();
+        for (var i = 0; i + 1 < present.length && i < 4; i++) {
+          addRel(present[i].name, 'related to', present[i + 1].name);
+        }
+      }
+    }
+
+    // 6. Generate concise facts from relationships
+    final facts = <ExtractedFact>[
+      for (final r in relationships)
+        ExtractedFact(
+          entity: r.subject,
+          attribute: r.predicate,
+          value: r.object,
+          statement: '${r.subject} ${r.predicate} ${r.object}.',
+        ),
+    ];
+
+    return ExtractedKnowledge(
+      entities: entities,
+      relationships: relationships,
+      facts: facts,
+    );
+  }
+
   /// Strips markdown fences / escaped newlines and locates the outermost JSON
   /// object `{ ... }` in the LLM response.
   static String _extractJsonObject(String raw) {

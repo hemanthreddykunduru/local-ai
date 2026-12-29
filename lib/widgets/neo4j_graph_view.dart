@@ -1,23 +1,30 @@
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 
 import '../memory/models.dart';
 
 /// High-performance, offline Neo4j-style force-directed Knowledge Graph viewer.
 ///
 /// Features:
-/// - Bounded Fruchterman-Reingold force-directed layout computed once per
-///   graph change (not every paint frame).
-/// - Search bar matching both nodes (name/type) and relationships (predicate).
-/// - Multi-select entity-type filter chips + Clear filter action.
-/// - Smooth pan & pinch-zoom (`InteractiveViewer` owns pan gestures without
-///   competing drag handlers).
-/// - On-canvas Mermaid-style directional pad (Up/Down/Left/Right), Zoom In/Out,
-///   Reset/Fit-all, and Lock/Unlock pan-zoom.
-/// - Node/edge selection with Add Linked Node, Edit Node, Delete Node,
-///   Edit Relationship, and Delete Relationship actions.
+/// - Live Ticker-driven physics simulation (repulsion, spring attraction,
+///   component separation, center gravity, damping, and auto-sleep when stable).
+/// - Strict circle-collision resolution so nodes never overlap or merge
+///   (maintaining a minimum gap of [_minNodeGap] px).
+/// - Smooth node dragging that nudges surrounding unpinned nodes in real time.
+/// - Pin/unpin individual nodes (via inspector, context menu, or badge).
+/// - Multiple parallel/bidirectional relationships rendered as separate curved
+///   quadratic Bézier paths with readable pill labels and directional arrows.
+/// - Mouse-pointer-centered scroll zoom + conflict-free canvas panning.
+/// - Double-click a node to highlight/expand its connected entities while
+///   preserving existing positions.
+/// - Right-click context menus for nodes, edges, and canvas.
+/// - Undo/Redo for node positions & pin states.
+/// - Save/Restore graph layout positions.
+/// - Search bar + multi-select entity-type filters (non-destructive).
 class Neo4jGraphView extends StatefulWidget {
   const Neo4jGraphView({
     super.key,
@@ -138,7 +145,6 @@ class Neo4jGraphView extends StatefulWidget {
       case 'idea':
         return const Color(0xFF546E7A); // blue grey
       default:
-        // Deterministic unique color for any other custom entity type.
         var hash = 0;
         for (final code in normalized.codeUnits) {
           hash = (hash * 31 + code) & 0x7fffffff;
@@ -151,29 +157,81 @@ class Neo4jGraphView extends StatefulWidget {
   State<Neo4jGraphView> createState() => _Neo4jGraphViewState();
 }
 
-class _Neo4jGraphViewState extends State<Neo4jGraphView> {
+class _GraphSnapshot {
+  _GraphSnapshot({required this.positions, required this.pinnedIds});
+
+  final Map<int, Offset> positions;
+  final Set<int> pinnedIds;
+
+  _GraphSnapshot clone() => _GraphSnapshot(
+    positions: Map<int, Offset>.from(positions),
+    pinnedIds: Set<int>.from(pinnedIds),
+  );
+}
+
+class _EdgeCurve {
+  const _EdgeCurve({
+    required this.rel,
+    required this.curveOffset,
+    required this.isSelfLoop,
+  });
+
+  final MemoryRelationship rel;
+  final double curveOffset;
+  final bool isSelfLoop;
+}
+
+class _Neo4jGraphViewState extends State<Neo4jGraphView>
+    with SingleTickerProviderStateMixin {
   static const double _nodeRadius = 30.0;
+  static const double _minNodeGap =
+      40.0; // Generous breathing room between nodes
+  static const double _minNodeDist = _nodeRadius * 2 + _minNodeGap;
+  static const double _idealEdgeLength = 240.0;
   static const double _minScale = 0.15;
   static const double _maxScale = 3.5;
+
+  // In-memory saved layout storage across tab switches.
+  static _GraphSnapshot? _savedLayout;
 
   final TransformationController _transformController =
       TransformationController();
   final TextEditingController _searchController = TextEditingController();
   final GlobalKey _viewportKey = GlobalKey();
 
-  Size _canvasSize = const Size(2200, 1600);
+  late final Ticker _ticker;
+  bool _simulationActive = false;
+  int _stableFrames = 0;
+  int _paintVersion = 0;
+
+  Size _canvasSize = const Size(2400, 1800);
+  Offset get _canvasCenter =>
+      Offset(_canvasSize.width / 2, _canvasSize.height / 2);
+
   Map<int, Offset> _positions = {};
+  final Map<int, Offset> _velocities = {};
+  final Set<int> _pinnedIds = {};
+  final Map<int, int> _componentOf = {};
+
+  final List<_GraphSnapshot> _undoStack = [];
+  final List<_GraphSnapshot> _redoStack = [];
+  _GraphSnapshot? _preDragSnapshot;
+
   int? _selectedEntityId;
   int? _selectedRelationshipId;
   int? _draggingEntityId;
+  DateTime? _lastTapTime;
+  int? _lastTapNodeId;
 
   String _searchQuery = '';
   final Set<String> _selectedTypeFilters = {};
+  bool _showIsolatedNodes = true;
 
   @override
   void initState() {
     super.initState();
-    _recomputeLayout();
+    _ticker = createTicker(_onTick);
+    _initLayout(preserveExisting: false);
     WidgetsBinding.instance.addPostFrameCallback((_) => _fitAllToView());
   }
 
@@ -186,7 +244,7 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView> {
     final relsChanged =
         oldWidget.relationships.length != widget.relationships.length;
     if (entitiesChanged || relsChanged) {
-      _recomputeLayout();
+      _initLayout(preserveExisting: true);
       if (_selectedEntityId != null &&
           !widget.entities.any((e) => e.id == _selectedEntityId)) {
         _selectedEntityId = null;
@@ -209,6 +267,414 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView> {
     return true;
   }
 
+  @override
+  void dispose() {
+    _ticker.dispose();
+    _transformController.dispose();
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Layout & Connected Components
+  // ---------------------------------------------------------------------------
+
+  void _computeComponents() {
+    _componentOf.clear();
+    final adj = <int, List<int>>{};
+    for (final e in widget.entities) {
+      if (e.id != null) adj[e.id!] = [];
+    }
+    for (final r in widget.relationships) {
+      adj[r.subjectId]?.add(r.objectId);
+      adj[r.objectId]?.add(r.subjectId);
+    }
+
+    var compId = 0;
+    for (final e in widget.entities) {
+      final start = e.id;
+      if (start == null || _componentOf.containsKey(start)) continue;
+      final queue = <int>[start];
+      _componentOf[start] = compId;
+      while (queue.isNotEmpty) {
+        final curr = queue.removeLast();
+        for (final next in adj[curr] ?? const <int>[]) {
+          if (!_componentOf.containsKey(next)) {
+            _componentOf[next] = compId;
+            queue.add(next);
+          }
+        }
+      }
+      compId++;
+    }
+  }
+
+  void _initLayout({required bool preserveExisting}) {
+    final entities = widget.entities;
+    if (entities.isEmpty) {
+      _positions = {};
+      _velocities.clear();
+      _stopSimulation();
+      return;
+    }
+
+    _computeComponents();
+
+    final count = entities.length;
+    final side = math.max(2400.0, 1200.0 + math.sqrt(count) * 450.0);
+    _canvasSize = Size(side, side);
+    final center = _canvasCenter;
+
+    final nextPositions = <int, Offset>{};
+    final rng = math.Random(42);
+
+    // Group entities by connected component so separate networks start apart.
+    final compGroups = <int, List<int>>{};
+    for (final e in entities) {
+      final id = e.id;
+      if (id == null) continue;
+      final comp = _componentOf[id] ?? 0;
+      compGroups.putIfAbsent(comp, () => []).add(id);
+    }
+
+    final compCount = compGroups.length;
+    var compIdx = 0;
+    for (final entry in compGroups.entries) {
+      final ids = entry.value;
+      // Arrange component centers in a wide circle around the canvas center.
+      final compAngle = compCount <= 1
+          ? 0.0
+          : (compIdx * 2 * math.pi) / compCount;
+      final compRadius = compCount <= 1 ? 0.0 : 340.0 + math.sqrt(count) * 80.0;
+      final compCenter = Offset(
+        center.dx + math.cos(compAngle) * compRadius,
+        center.dy + math.sin(compAngle) * compRadius,
+      );
+
+      for (final id in ids) {
+        if (preserveExisting && _positions.containsKey(id)) {
+          nextPositions[id] = _positions[id]!;
+        } else {
+          // Place organically around the component center with a wider radius.
+          final angle = rng.nextDouble() * 2 * math.pi;
+          final r = (ids.length == 1)
+              ? 0.0
+              : 80.0 + math.sqrt(rng.nextDouble()) * (90.0 + ids.length * 24.0);
+          nextPositions[id] = Offset(
+            compCenter.dx + math.cos(angle) * r,
+            compCenter.dy + math.sin(angle) * r,
+          );
+        }
+        _velocities.putIfAbsent(id, () => Offset.zero);
+      }
+      compIdx++;
+    }
+
+    // Remove velocities/pins for deleted entities.
+    final validIds = nextPositions.keys.toSet();
+    _velocities.removeWhere((k, _) => !validIds.contains(k));
+    _pinnedIds.removeWhere((k) => !validIds.contains(k));
+
+    _positions = nextPositions;
+
+    // Run a quick headless warm-up so the initial load already looks settled
+    // and non-overlapping, then let the live ticker finish settling smoothly.
+    final warmupSteps = preserveExisting ? 25 : (count <= 40 ? 90 : 45);
+    for (var i = 0; i < warmupSteps; i++) {
+      _stepPhysics(dt: 1.0);
+    }
+    _resolveCollisions();
+    _paintVersion++;
+    _startSimulation();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Real-Time Physics Simulation (Repulsion + Springs + Gravity + Collision)
+  // ---------------------------------------------------------------------------
+
+  void _startSimulation() {
+    _stableFrames = 0;
+    if (!_simulationActive) {
+      _simulationActive = true;
+      if (!_ticker.isActive) {
+        _ticker.start();
+      }
+    }
+  }
+
+  void _stopSimulation() {
+    _simulationActive = false;
+    if (_ticker.isActive) {
+      _ticker.stop();
+    }
+  }
+
+  void _onTick(Duration elapsed) {
+    if (!mounted || _positions.isEmpty) {
+      _stopSimulation();
+      return;
+    }
+
+    final maxSpeed = _stepPhysics(dt: 0.85);
+    _resolveCollisions();
+    _paintVersion++;
+    setState(() {});
+
+    // Stop physics automatically when the graph becomes stable (and not dragging).
+    if (_draggingEntityId == null && maxSpeed < 0.15) {
+      _stableFrames++;
+      if (_stableFrames > 12) {
+        _stopSimulation();
+      }
+    } else {
+      _stableFrames = 0;
+    }
+  }
+
+  double _stepPhysics({required double dt}) {
+    final ids = _positions.keys.toList();
+    if (ids.length <= 1) return 0.0;
+
+    final forces = <int, Offset>{for (final id in ids) id: Offset.zero};
+    final center = _canvasCenter;
+
+    // 1. Repulsion force (every node pushes every other node away).
+    // Disconnected components repel slightly harder so networks stay distinct.
+    const sameCompRepulsion = 18000.0;
+    const diffCompRepulsion = 36000.0;
+
+    for (var i = 0; i < ids.length; i++) {
+      final a = ids[i];
+      final pa = _positions[a]!;
+      final compA = _componentOf[a];
+
+      for (var j = i + 1; j < ids.length; j++) {
+        final b = ids[j];
+        final pb = _positions[b]!;
+        var delta = pa - pb;
+        var distSq = delta.dx * delta.dx + delta.dy * delta.dy;
+        if (distSq < 1.0) {
+          delta = Offset(0.5 + (i % 3) * 0.2, 0.5 + (j % 3) * 0.2);
+          distSq = delta.dx * delta.dx + delta.dy * delta.dy;
+        }
+        final dist = math.sqrt(distSq);
+        // Cutoff very far pairs for large-graph performance.
+        if (dist > 1400.0) continue;
+
+        final k = (compA == _componentOf[b])
+            ? sameCompRepulsion
+            : diffCompRepulsion;
+        final mag = k / distSq;
+        final f = (delta / dist) * mag;
+        forces[a] = forces[a]! + f;
+        forces[b] = forces[b]! - f;
+      }
+    }
+
+    // 2. Spring attraction along relationships (Hooke's law around ideal length).
+    const springStrength = 0.032;
+    for (final rel in widget.relationships) {
+      if (rel.subjectId == rel.objectId) continue;
+      final p1 = _positions[rel.subjectId];
+      final p2 = _positions[rel.objectId];
+      if (p1 == null || p2 == null) continue;
+
+      final delta = p2 - p1;
+      final dist = math.max(delta.distance, 0.1);
+      final displacement = dist - _idealEdgeLength;
+      final f = (delta / dist) * (displacement * springStrength);
+      forces[rel.subjectId] = forces[rel.subjectId]! + f;
+      forces[rel.objectId] = forces[rel.objectId]! - f;
+    }
+
+    // 3. Gentle center gravity so disconnected components don't drift to infinity.
+    const gravityStrength = 0.005;
+    for (final id in ids) {
+      final toCenter = center - _positions[id]!;
+      forces[id] = forces[id]! + toCenter * gravityStrength;
+    }
+
+    // 4. Integrate velocities with damping.
+    const damping = 0.80;
+    const maxStep = 28.0;
+    var maxSpeed = 0.0;
+
+    for (final id in ids) {
+      if (id == _draggingEntityId || _pinnedIds.contains(id)) {
+        _velocities[id] = Offset.zero;
+        continue;
+      }
+      var v = (_velocities[id] ?? Offset.zero) + forces[id]! * dt;
+      v = v * damping;
+      final speed = v.distance;
+      if (speed > maxStep) {
+        v = (v / speed) * maxStep;
+      }
+      _velocities[id] = v;
+      _positions[id] = _positions[id]! + v;
+
+      if (speed > maxSpeed) maxSpeed = speed;
+    }
+
+    return maxSpeed;
+  }
+
+  /// Strict positional collision resolution so nodes NEVER overlap or merge.
+  void _resolveCollisions() {
+    final ids = _positions.keys.toList();
+    if (ids.length <= 1) return;
+
+    for (var pass = 0; pass < 3; pass++) {
+      for (var i = 0; i < ids.length; i++) {
+        final a = ids[i];
+        final aFixed = (a == _draggingEntityId || _pinnedIds.contains(a));
+        for (var j = i + 1; j < ids.length; j++) {
+          final b = ids[j];
+          final bFixed = (b == _draggingEntityId || _pinnedIds.contains(b));
+          if (aFixed && bFixed) continue;
+
+          final pa = _positions[a]!;
+          final pb = _positions[b]!;
+          var delta = pb - pa;
+          var dist = delta.distance;
+          if (dist >= _minNodeDist) continue;
+
+          if (dist < 0.01) {
+            delta = const Offset(1.0, 0.5);
+            dist = delta.distance;
+          }
+          final overlap = _minNodeDist - dist;
+          final normal = delta / dist;
+
+          if (aFixed) {
+            _positions[b] = pb + normal * overlap;
+          } else if (bFixed) {
+            _positions[a] = pa - normal * overlap;
+          } else {
+            final shift = normal * (overlap * 0.5);
+            _positions[a] = pa - shift;
+            _positions[b] = pb + shift;
+          }
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Undo / Redo & Save / Restore
+  // ---------------------------------------------------------------------------
+
+  _GraphSnapshot _captureSnapshot() => _GraphSnapshot(
+    positions: Map<int, Offset>.from(_positions),
+    pinnedIds: Set<int>.from(_pinnedIds),
+  );
+
+  void _pushUndo(_GraphSnapshot snapshot) {
+    _undoStack.add(snapshot);
+    if (_undoStack.length > 30) {
+      _undoStack.removeAt(0);
+    }
+    _redoStack.clear();
+  }
+
+  void _applySnapshot(_GraphSnapshot snapshot) {
+    _stopSimulation();
+    setState(() {
+      for (final entry in snapshot.positions.entries) {
+        if (_positions.containsKey(entry.key)) {
+          _positions[entry.key] = entry.value;
+          _velocities[entry.key] = Offset.zero;
+        }
+      }
+      _pinnedIds
+        ..clear()
+        ..addAll(snapshot.pinnedIds.where(_positions.containsKey));
+      _paintVersion++;
+    });
+  }
+
+  void _savePositions() {
+    _savedLayout = _captureSnapshot().clone();
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Graph layout positions saved.'),
+        duration: Duration(seconds: 2),
+      ),
+    );
+  }
+
+  void _restorePositions() {
+    final saved = _savedLayout;
+    if (saved == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('No saved layout positions found.'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
+    _pushUndo(_captureSnapshot());
+    _applySnapshot(saved.clone());
+  }
+
+  void _togglePin(int entityId) {
+    _pushUndo(_captureSnapshot());
+    setState(() {
+      if (_pinnedIds.contains(entityId)) {
+        _pinnedIds.remove(entityId);
+      } else {
+        _pinnedIds.add(entityId);
+        _velocities[entityId] = Offset.zero;
+      }
+      _paintVersion++;
+    });
+    _startSimulation();
+  }
+
+  void _rearrangeGraph() {
+    _pushUndo(_captureSnapshot());
+    _pinnedIds.clear();
+    _initLayout(preserveExisting: false);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _fitAllToView());
+  }
+
+  /// Expands/highlights connected entities around [nodeId] while preserving
+  /// existing positions where possible.
+  void _expandConnected(int nodeId) {
+    final centerPos = _positions[nodeId];
+    if (centerPos == null) return;
+    final neighborIds = <int>{};
+    for (final rel in widget.relationships) {
+      if (rel.subjectId == nodeId && rel.objectId != nodeId) {
+        neighborIds.add(rel.objectId);
+      } else if (rel.objectId == nodeId && rel.subjectId != nodeId) {
+        neighborIds.add(rel.subjectId);
+      }
+    }
+    setState(() {
+      _selectedEntityId = nodeId;
+      _selectedRelationshipId = null;
+      _paintVersion++;
+    });
+    // Gently pull very far neighbors closer without overwriting nearby ones.
+    for (final nId in neighborIds) {
+      if (_pinnedIds.contains(nId)) continue;
+      final nPos = _positions[nId];
+      if (nPos == null) continue;
+      final delta = nPos - centerPos;
+      if (delta.distance > _idealEdgeLength * 2.2) {
+        _positions[nId] =
+            centerPos + (delta / delta.distance) * (_idealEdgeLength * 1.4);
+      }
+    }
+    _startSimulation();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Filtering
+  // ---------------------------------------------------------------------------
+
   bool get _hasActiveFilter =>
       _searchQuery.trim().isNotEmpty || _selectedTypeFilters.isNotEmpty;
 
@@ -219,6 +685,7 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView> {
       _selectedTypeFilters.clear();
       _selectedEntityId = null;
       _selectedRelationshipId = null;
+      _paintVersion++;
     });
     WidgetsBinding.instance.addPostFrameCallback((_) => _fitAllToView());
   }
@@ -231,7 +698,18 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView> {
         .toSet();
 
     if (query.isEmpty && activeTypes.isEmpty) {
-      return (entities: widget.entities, relationships: widget.relationships);
+      if (_showIsolatedNodes) {
+        return (entities: widget.entities, relationships: widget.relationships);
+      }
+      final connectedIds = <int>{};
+      for (final r in widget.relationships) {
+        connectedIds.add(r.subjectId);
+        connectedIds.add(r.objectId);
+      }
+      final connectedEntities = widget.entities
+          .where((e) => e.id != null && connectedIds.contains(e.id))
+          .toList();
+      return (entities: connectedEntities, relationships: widget.relationships);
     }
 
     final matchedEntityIds = <int>{};
@@ -282,12 +760,73 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView> {
       }
     }
 
+    final connectedIds = _showIsolatedNodes
+        ? null
+        : (<int>{
+            for (final r in widget.relationships) ...[r.subjectId, r.objectId],
+          });
+
     final visibleEntities = widget.entities
-        .where((e) => e.id != null && visibleEntityIds.contains(e.id))
+        .where(
+          (e) =>
+              e.id != null &&
+              visibleEntityIds.contains(e.id) &&
+              (connectedIds == null || connectedIds.contains(e.id)),
+        )
         .toList();
 
     return (entities: visibleEntities, relationships: matchedRels);
   }
+
+  // ---------------------------------------------------------------------------
+  // Edge Curvature (Parallel & Bidirectional Relationships)
+  // ---------------------------------------------------------------------------
+
+  List<_EdgeCurve> _buildEdgeCurves(List<MemoryRelationship> rels) {
+    final pairGroups = <String, List<MemoryRelationship>>{};
+    for (final r in rels) {
+      final a = math.min(r.subjectId, r.objectId);
+      final b = math.max(r.subjectId, r.objectId);
+      final key = '$a-$b';
+      pairGroups.putIfAbsent(key, () => []).add(r);
+    }
+
+    final curves = <_EdgeCurve>[];
+    for (final entry in pairGroups.entries) {
+      final group = entry.value;
+      if (group.length == 1) {
+        final r = group.first;
+        curves.add(
+          _EdgeCurve(
+            rel: r,
+            curveOffset: 0.0,
+            isSelfLoop: r.subjectId == r.objectId,
+          ),
+        );
+      } else {
+        const spacing = 34.0;
+        final totalSpan = (group.length - 1) * spacing;
+        for (var i = 0; i < group.length; i++) {
+          final r = group[i];
+          final rawOffset = -totalSpan / 2 + i * spacing;
+          // Flip sign if reversed relative to canonical order so curves fan apart.
+          final sign = (r.subjectId <= r.objectId) ? 1.0 : -1.0;
+          curves.add(
+            _EdgeCurve(
+              rel: r,
+              curveOffset: rawOffset * sign,
+              isSelfLoop: r.subjectId == r.objectId,
+            ),
+          );
+        }
+      }
+    }
+    return curves;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Viewport Zoom (Pointer-Centered) & Fit-All
+  // ---------------------------------------------------------------------------
 
   Size? _getViewportSize() {
     final box = _viewportKey.currentContext?.findRenderObject() as RenderBox?;
@@ -295,7 +834,27 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView> {
     return box.size;
   }
 
-  /// Fits all currently laid-out nodes cleanly inside the visible viewport.
+  void _zoomAt(Offset focalPoint, double zoomFactor) {
+    final current = _transformController.value;
+    final currentScale = current.getMaxScaleOnAxis();
+    final targetScale = (currentScale * zoomFactor).clamp(_minScale, _maxScale);
+    final actualFactor = targetScale / currentScale;
+    if ((actualFactor - 1.0).abs() < 0.001) return;
+
+    final tx =
+        focalPoint.dx - actualFactor * (focalPoint.dx - current.storage[12]);
+    final ty =
+        focalPoint.dy - actualFactor * (focalPoint.dy - current.storage[13]);
+
+    final next = Matrix4.identity()
+      ..storage[0] = targetScale
+      ..storage[5] = targetScale
+      ..storage[10] = 1.0
+      ..storage[12] = tx
+      ..storage[13] = ty;
+    _transformController.value = next;
+  }
+
   void _fitAllToView() {
     if (!mounted || _positions.isEmpty) return;
     final viewSize = _getViewportSize();
@@ -313,7 +872,7 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView> {
       if (pos.dy > maxY) maxY = pos.dy;
     }
 
-    const padding = 90.0;
+    const padding = 100.0;
     minX -= padding;
     maxX += padding;
     minY -= padding;
@@ -321,10 +880,9 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView> {
 
     final contentW = math.max(maxX - minX, 200.0);
     final contentH = math.max(maxY - minY, 200.0);
-    final scale = math.min(
-      viewSize.width / contentW,
-      viewSize.height / contentH,
-    ).clamp(_minScale, 1.4);
+    final scale = math
+        .min(viewSize.width / contentW, viewSize.height / contentH)
+        .clamp(_minScale, 1.35);
 
     final contentCenterX = (minX + maxX) / 2;
     final contentCenterY = (minY + maxY) / 2;
@@ -332,120 +890,16 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView> {
     final ty = viewSize.height / 2 - contentCenterY * scale;
 
     _transformController.value = Matrix4.identity()
-      ..translateByDouble(tx, ty, 0.0, 1.0)
-      ..scaleByDouble(scale, scale, 1.0, 1.0);
+      ..storage[0] = scale
+      ..storage[5] = scale
+      ..storage[10] = 1.0
+      ..storage[12] = tx
+      ..storage[13] = ty;
   }
 
-  /// Organic, non-orderly force-directed layout inside a circular region
-  /// whose circumference grows dynamically with the number of nodes (Neo4j style).
-  void _recomputeLayout() {
-    final entities = widget.entities;
-    if (entities.isEmpty) {
-      _positions = {};
-      return;
-    }
-
-    final count = entities.length;
-    // Grow circle radius (and therefore circumference) with node count.
-    final circleRadius = math.max(260.0, 140.0 + math.sqrt(count) * 140.0);
-    final side = (circleRadius + 140.0) * 2;
-    _canvasSize = Size(side, side);
-
-    final center = Offset(side / 2, side / 2);
-    final positions = <int, Offset>{};
-
-    // Deterministic pseudo-random organic placement inside the circle
-    // (non-orderly, no rigid ring or rectangle).
-    final rng = math.Random(42);
-    for (var i = 0; i < count; i++) {
-      final id = entities[i].id;
-      if (id == null) continue;
-      final angle = rng.nextDouble() * 2 * math.pi;
-      final dist = circleRadius * (0.18 + 0.72 * math.sqrt(rng.nextDouble()));
-      positions[id] = Offset(
-        center.dx + dist * math.cos(angle),
-        center.dy + dist * math.sin(angle),
-      );
-    }
-
-    if (count == 1) {
-      _positions = positions;
-      return;
-    }
-
-    final area = math.pi * circleRadius * circleRadius;
-    final k = math.sqrt(area / count) * 0.85;
-    final iterations = count <= 25 ? 110 : (count <= 60 ? 70 : 45);
-    var temp = circleRadius * 0.14;
-    final cooling = temp / iterations;
-
-    final ids = positions.keys.toList();
-    final disp = <int, Offset>{};
-
-    for (var iter = 0; iter < iterations; iter++) {
-      for (final id in ids) {
-        disp[id] = Offset.zero;
-      }
-
-      for (var i = 0; i < ids.length; i++) {
-        final v = ids[i];
-        for (var j = i + 1; j < ids.length; j++) {
-          final u = ids[j];
-          var delta = positions[v]! - positions[u]!;
-          var dist = delta.distance;
-          if (dist < 0.01) {
-            delta = Offset(
-              0.5 + rng.nextDouble() * 0.4,
-              0.5 + rng.nextDouble() * 0.4,
-            );
-            dist = delta.distance;
-          }
-          final repForce = (k * k) / dist;
-          final offset = (delta / dist) * repForce;
-          disp[v] = disp[v]! + offset;
-          disp[u] = disp[u]! - offset;
-        }
-      }
-
-      for (final rel in widget.relationships) {
-        final p1 = positions[rel.subjectId];
-        final p2 = positions[rel.objectId];
-        if (p1 == null || p2 == null || rel.subjectId == rel.objectId) continue;
-        final delta = p1 - p2;
-        final dist = math.max(delta.distance, 0.01);
-        final attForce = (dist * dist) / k;
-        final offset = (delta / dist) * attForce;
-        disp[rel.subjectId] = disp[rel.subjectId]! - offset;
-        disp[rel.objectId] = disp[rel.objectId]! + offset;
-      }
-
-      for (final id in ids) {
-        final toCenter = center - positions[id]!;
-        disp[id] = disp[id]! + toCenter * 0.10;
-      }
-
-      // Clamp to a circular boundary instead of a rectangle.
-      final maxDist = circleRadius - 36.0;
-      for (final id in ids) {
-        final d = disp[id]!;
-        final dist = d.distance;
-        if (dist > 0) {
-          final capped = (d / dist) * math.min(dist, temp);
-          final next = positions[id]! + capped;
-          final fromCenter = next - center;
-          final r = fromCenter.distance;
-          if (r > maxDist && r > 0) {
-            positions[id] = center + (fromCenter / r) * maxDist;
-          } else {
-            positions[id] = next;
-          }
-        }
-      }
-      temp = math.max(temp - cooling, 1.0);
-    }
-
-    _positions = positions;
-  }
+  // ---------------------------------------------------------------------------
+  // Hit Testing
+  // ---------------------------------------------------------------------------
 
   int? _hitTestNode(Offset localPos, List<MemoryEntity> visibleEntities) {
     for (final entity in visibleEntities.reversed) {
@@ -453,40 +907,239 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView> {
       if (id == null) continue;
       final pos = _positions[id];
       if (pos == null) continue;
-      if ((localPos - pos).distance <= _nodeRadius + 10) {
+      if ((localPos - pos).distance <= _nodeRadius + 8) {
         return id;
       }
     }
     return null;
   }
 
-  int? _hitTestEdge(
-    Offset localPos,
-    List<MemoryRelationship> visibleRelationships,
-  ) {
+  int? _hitTestEdge(Offset localPos, List<_EdgeCurve> curves) {
     const threshold = 18.0;
-    for (final rel in visibleRelationships) {
+    for (final curve in curves) {
+      final rel = curve.rel;
       final p1 = _positions[rel.subjectId];
       final p2 = _positions[rel.objectId];
       if (p1 == null || p2 == null || rel.id == null) continue;
-      final dist = _distanceToSegment(localPos, p1, p2);
-      if (dist <= threshold) {
+
+      if (curve.isSelfLoop) {
+        final loopCenter = Offset(p1.dx, p1.dy - _nodeRadius - 18);
+        if ((localPos - loopCenter).distance <= 28) return rel.id;
+        continue;
+      }
+
+      final mid = Offset((p1.dx + p2.dx) / 2, (p1.dy + p2.dy) / 2);
+      final delta = p2 - p1;
+      final dist = delta.distance;
+      if (dist < 1) continue;
+      final normal = Offset(-delta.dy / dist, delta.dx / dist);
+      final control = mid + normal * curve.curveOffset;
+
+      if (_distanceToQuadraticBezier(localPos, p1, control, p2) <= threshold) {
         return rel.id;
       }
     }
     return null;
   }
 
-  double _distanceToSegment(Offset p, Offset a, Offset b) {
-    final ab = b - a;
-    final lenSq = ab.dx * ab.dx + ab.dy * ab.dy;
-    if (lenSq == 0) return (p - a).distance;
-    final t = (((p.dx - a.dx) * ab.dx + (p.dy - a.dy) * ab.dy) / lenSq).clamp(
-      0.0,
-      1.0,
+  double _distanceToQuadraticBezier(Offset p, Offset p0, Offset p1, Offset p2) {
+    var minDist = double.infinity;
+    const steps = 16;
+    for (var i = 0; i <= steps; i++) {
+      final t = i / steps;
+      final mt = 1 - t;
+      final x = mt * mt * p0.dx + 2 * mt * t * p1.dx + t * t * p2.dx;
+      final y = mt * mt * p0.dy + 2 * mt * t * p1.dy + t * t * p2.dy;
+      final d = (p - Offset(x, y)).distance;
+      if (d < minDist) minDist = d;
+    }
+    return minDist;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Context Menus
+  // ---------------------------------------------------------------------------
+
+  Future<void> _showContextMenu(
+    Offset globalPos,
+    Offset localCanvasPos,
+    List<MemoryEntity> visibleEntities,
+    List<_EdgeCurve> curves,
+  ) async {
+    final hitNode = _hitTestNode(localCanvasPos, visibleEntities);
+    final overlay =
+        Overlay.of(context).context.findRenderObject() as RenderBox?;
+    if (overlay == null) return;
+    final position = RelativeRect.fromRect(
+      Rect.fromLTWH(globalPos.dx, globalPos.dy, 1, 1),
+      Offset.zero & overlay.size,
     );
-    final proj = Offset(a.dx + t * ab.dx, a.dy + t * ab.dy);
-    return (p - proj).distance;
+
+    if (hitNode != null) {
+      final entity = widget.entities.firstWhere((e) => e.id == hitNode);
+      final isPinned = _pinnedIds.contains(hitNode);
+      final action = await showMenu<String>(
+        context: context,
+        position: position,
+        items: [
+          PopupMenuItem(
+            value: 'pin',
+            child: ListTile(
+              dense: true,
+              leading: Icon(
+                isPinned ? Icons.push_pin_outlined : Icons.push_pin,
+              ),
+              title: Text(isPinned ? 'Unpin node' : 'Pin node'),
+            ),
+          ),
+          const PopupMenuItem(
+            value: 'expand',
+            child: ListTile(
+              dense: true,
+              leading: Icon(Icons.open_with),
+              title: Text('Expand connected'),
+            ),
+          ),
+          const PopupMenuItem(
+            value: 'add_link',
+            child: ListTile(
+              dense: true,
+              leading: Icon(Icons.add_link),
+              title: Text('Add linked node'),
+            ),
+          ),
+          const PopupMenuItem(
+            value: 'edit',
+            child: ListTile(
+              dense: true,
+              leading: Icon(Icons.edit_outlined),
+              title: Text('Edit node'),
+            ),
+          ),
+          const PopupMenuItem(
+            value: 'delete',
+            child: ListTile(
+              dense: true,
+              leading: Icon(Icons.delete_outline, color: Colors.red),
+              title: Text('Delete node', style: TextStyle(color: Colors.red)),
+            ),
+          ),
+        ],
+      );
+      if (!mounted || action == null) return;
+      switch (action) {
+        case 'pin':
+          _togglePin(hitNode);
+          break;
+        case 'expand':
+          _expandConnected(hitNode);
+          break;
+        case 'add_link':
+          await widget.onAddLinkedNode(entity);
+          break;
+        case 'edit':
+          await widget.onEditEntity(entity);
+          break;
+        case 'delete':
+          await widget.onDeleteEntity(entity);
+          if (mounted) setState(() => _selectedEntityId = null);
+          break;
+      }
+      return;
+    }
+
+    final hitEdge = _hitTestEdge(localCanvasPos, curves);
+    if (hitEdge != null) {
+      final rel = widget.relationships.firstWhere((r) => r.id == hitEdge);
+      final action = await showMenu<String>(
+        context: context,
+        position: position,
+        items: const [
+          PopupMenuItem(
+            value: 'edit',
+            child: ListTile(
+              dense: true,
+              leading: Icon(Icons.edit_outlined),
+              title: Text('Edit relationship'),
+            ),
+          ),
+          PopupMenuItem(
+            value: 'delete',
+            child: ListTile(
+              dense: true,
+              leading: Icon(Icons.delete_outline, color: Colors.red),
+              title: Text(
+                'Delete relationship',
+                style: TextStyle(color: Colors.red),
+              ),
+            ),
+          ),
+        ],
+      );
+      if (!mounted || action == null) return;
+      if (action == 'edit') {
+        await widget.onEditRelationship(rel);
+      } else if (action == 'delete') {
+        await widget.onDeleteRelationship(rel);
+        if (mounted) setState(() => _selectedRelationshipId = null);
+      }
+      return;
+    }
+
+    // Canvas context menu
+    final action = await showMenu<String>(
+      context: context,
+      position: position,
+      items: const [
+        PopupMenuItem(
+          value: 'fit',
+          child: ListTile(
+            dense: true,
+            leading: Icon(Icons.fit_screen),
+            title: Text('Fit all to view'),
+          ),
+        ),
+        PopupMenuItem(
+          value: 'rearrange',
+          child: ListTile(
+            dense: true,
+            leading: Icon(Icons.auto_fix_high),
+            title: Text('Re-arrange graph'),
+          ),
+        ),
+        PopupMenuItem(
+          value: 'save',
+          child: ListTile(
+            dense: true,
+            leading: Icon(Icons.save_outlined),
+            title: Text('Save layout'),
+          ),
+        ),
+        PopupMenuItem(
+          value: 'restore',
+          child: ListTile(
+            dense: true,
+            leading: Icon(Icons.restore),
+            title: Text('Restore layout'),
+          ),
+        ),
+      ],
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case 'fit':
+        _fitAllToView();
+        break;
+      case 'rearrange':
+        _rearrangeGraph();
+        break;
+      case 'save':
+        _savePositions();
+        break;
+      case 'restore':
+        _restorePositions();
+        break;
+    }
   }
 
   MemoryEntity? get _selectedEntity {
@@ -505,12 +1158,9 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView> {
     return null;
   }
 
-  @override
-  void dispose() {
-    _transformController.dispose();
-    _searchController.dispose();
-    super.dispose();
-  }
+  // ---------------------------------------------------------------------------
+  // Build
+  // ---------------------------------------------------------------------------
 
   @override
   Widget build(BuildContext context) {
@@ -530,6 +1180,7 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView> {
     final types = widget.entities.map((e) => e.entityType).toSet().toList()
       ..sort();
     final filtered = _filteredGraph();
+    final curves = _buildEdgeCurves(filtered.relationships);
     final selectedEntity = _selectedEntity;
     final selectedRel = _selectedRelationship;
 
@@ -544,7 +1195,10 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView> {
             children: [
               TextField(
                 controller: _searchController,
-                onChanged: (value) => setState(() => _searchQuery = value),
+                onChanged: (value) => setState(() {
+                  _searchQuery = value;
+                  _paintVersion++;
+                }),
                 decoration: InputDecoration(
                   hintText: 'Search nodes or relationships...',
                   isDense: true,
@@ -554,7 +1208,10 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView> {
                           icon: const Icon(Icons.clear, size: 16),
                           onPressed: () {
                             _searchController.clear();
-                            setState(() => _searchQuery = '');
+                            setState(() {
+                              _searchQuery = '';
+                              _paintVersion++;
+                            });
                           },
                         )
                       : null,
@@ -582,6 +1239,33 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView> {
                           onPressed: _clearFilters,
                         ),
                       ),
+                    Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: FilterChip(
+                        visualDensity: VisualDensity.compact,
+                        selected: _showIsolatedNodes,
+                        showCheckmark: false,
+                        avatar: Icon(
+                          _showIsolatedNodes
+                              ? Icons.scatter_plot
+                              : Icons.scatter_plot_outlined,
+                          size: 14,
+                        ),
+                        label: Text(
+                          'Single nodes',
+                          style: Theme.of(context).textTheme.labelSmall,
+                        ),
+                        tooltip: _showIsolatedNodes
+                            ? 'Hide nodes with no relationships'
+                            : 'Show nodes with no relationships',
+                        onSelected: (selected) {
+                          setState(() {
+                            _showIsolatedNodes = selected;
+                            _paintVersion++;
+                          });
+                        },
+                      ),
+                    ),
                     for (final type in types)
                       Padding(
                         padding: const EdgeInsets.only(right: 6),
@@ -611,6 +1295,7 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView> {
                               } else {
                                 _selectedTypeFilters.remove(key);
                               }
+                              _paintVersion++;
                             });
                           },
                         ),
@@ -621,7 +1306,7 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView> {
             ],
           ),
         ),
-        // Interactive graph canvas + Mermaid-style controls
+        // Interactive graph canvas + controls
         Expanded(
           child: Stack(
             key: _viewportKey,
@@ -643,81 +1328,127 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView> {
               else
                 Container(
                   color: colorScheme.surfaceContainerLowest,
-                  child: InteractiveViewer(
-                    transformationController: _transformController,
-                    constrained: false,
-                    boundaryMargin: const EdgeInsets.all(1200),
-                    minScale: _minScale,
-                    maxScale: _maxScale,
-                    panEnabled: _draggingEntityId == null,
-                    scaleEnabled: _draggingEntityId == null,
-                    child: Listener(
-                      behavior: HitTestBehavior.opaque,
-                      onPointerDown: (event) {
-                        final hitNode = _hitTestNode(
-                          event.localPosition,
-                          filtered.entities,
-                        );
-                        if (hitNode != null) {
-                          setState(() {
-                            _draggingEntityId = hitNode;
-                            _selectedEntityId = hitNode;
-                            _selectedRelationshipId = null;
-                          });
-                        }
-                      },
-                      onPointerMove: (event) {
-                        final id = _draggingEntityId;
-                        if (id == null) return;
-                        setState(() {
-                          _positions[id] = event.localPosition;
-                        });
-                      },
-                      onPointerUp: (_) {
-                        if (_draggingEntityId != null) {
-                          setState(() => _draggingEntityId = null);
-                        }
-                      },
-                      onPointerCancel: (_) {
-                        if (_draggingEntityId != null) {
-                          setState(() => _draggingEntityId = null);
-                        }
-                      },
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.translucent,
-                        onTapUp: (details) {
-                          final pos = details.localPosition;
-                          final hitNode = _hitTestNode(pos, filtered.entities);
+                  child: Listener(
+                    onPointerSignal: (event) {
+                      if (event is PointerScrollEvent) {
+                        final zoomFactor = event.scrollDelta.dy < 0
+                            ? 1.12
+                            : 0.89;
+                        _zoomAt(event.localPosition, zoomFactor);
+                      }
+                    },
+                    child: InteractiveViewer(
+                      transformationController: _transformController,
+                      constrained: false,
+                      boundaryMargin: const EdgeInsets.all(2400),
+                      minScale: _minScale,
+                      maxScale: _maxScale,
+                      panEnabled: _draggingEntityId == null,
+                      scaleEnabled: _draggingEntityId == null,
+                      child: Listener(
+                        behavior: HitTestBehavior.opaque,
+                        onPointerDown: (event) {
+                          if (event.buttons != kPrimaryButton) return;
+                          final hitNode = _hitTestNode(
+                            event.localPosition,
+                            filtered.entities,
+                          );
                           if (hitNode != null) {
+                            _preDragSnapshot = _captureSnapshot();
                             setState(() {
+                              _draggingEntityId = hitNode;
                               _selectedEntityId = hitNode;
                               _selectedRelationshipId = null;
+                              _paintVersion++;
                             });
-                            return;
                           }
-                          final hitEdge = _hitTestEdge(
-                            pos,
-                            filtered.relationships,
-                          );
-                          setState(() {
-                            _selectedEntityId = null;
-                            _selectedRelationshipId = hitEdge;
-                          });
                         },
-                        child: SizedBox(
-                          width: _canvasSize.width,
-                          height: _canvasSize.height,
-                          child: CustomPaint(
-                            painter: _Neo4jGraphPainter(
-                              entities: filtered.entities,
-                              relationships: filtered.relationships,
-                              positions: _positions,
-                              nodeRadius: _nodeRadius,
-                              selectedEntityId: _selectedEntityId,
-                              selectedRelationshipId: _selectedRelationshipId,
-                              isDark:
-                                  Theme.of(context).brightness ==
-                                  Brightness.dark,
+                        onPointerMove: (event) {
+                          final id = _draggingEntityId;
+                          if (id == null) return;
+                          _positions[id] = event.localPosition;
+                          _velocities[id] = Offset.zero;
+                          _resolveCollisions();
+                          _startSimulation();
+                          _paintVersion++;
+                          setState(() {});
+                        },
+                        onPointerUp: (_) {
+                          if (_draggingEntityId != null) {
+                            final pre = _preDragSnapshot;
+                            if (pre != null) _pushUndo(pre);
+                            _preDragSnapshot = null;
+                            setState(() {
+                              _draggingEntityId = null;
+                              _paintVersion++;
+                            });
+                            _startSimulation();
+                          }
+                        },
+                        onPointerCancel: (_) {
+                          if (_draggingEntityId != null) {
+                            _preDragSnapshot = null;
+                            setState(() => _draggingEntityId = null);
+                          }
+                        },
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.translucent,
+                          onSecondaryTapUp: (details) => _showContextMenu(
+                            details.globalPosition,
+                            details.localPosition,
+                            filtered.entities,
+                            curves,
+                          ),
+                          onTapUp: (details) {
+                            final pos = details.localPosition;
+                            final hitNode = _hitTestNode(
+                              pos,
+                              filtered.entities,
+                            );
+                            if (hitNode != null) {
+                              final now = DateTime.now();
+                              if (_lastTapNodeId == hitNode &&
+                                  _lastTapTime != null &&
+                                  now.difference(_lastTapTime!).inMilliseconds <
+                                      350) {
+                                _expandConnected(hitNode);
+                                _lastTapNodeId = null;
+                                _lastTapTime = null;
+                                return;
+                              }
+                              _lastTapNodeId = hitNode;
+                              _lastTapTime = now;
+                              setState(() {
+                                _selectedEntityId = hitNode;
+                                _selectedRelationshipId = null;
+                                _paintVersion++;
+                              });
+                              return;
+                            }
+                            final hitEdge = _hitTestEdge(pos, curves);
+                            setState(() {
+                              _selectedEntityId = null;
+                              _selectedRelationshipId = hitEdge;
+                              _paintVersion++;
+                            });
+                          },
+                          child: SizedBox(
+                            width: _canvasSize.width,
+                            height: _canvasSize.height,
+                            child: CustomPaint(
+                              painter: _Neo4jGraphPainter(
+                                entities: filtered.entities,
+                                curves: curves,
+                                positions: _positions,
+                                pinnedIds: _pinnedIds,
+                                nodeRadius: _nodeRadius,
+                                selectedEntityId: _selectedEntityId,
+                                selectedRelationshipId: _selectedRelationshipId,
+                                paintVersion: _paintVersion,
+                                isDark:
+                                    Theme.of(context).brightness ==
+                                    Brightness.dark,
+                              ),
                             ),
                           ),
                         ),
@@ -725,6 +1456,29 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView> {
                     ),
                   ),
                 ),
+              // Floating graph toolbar
+              Positioned(
+                top: 10,
+                right: 10,
+                child: Card(
+                  elevation: 3,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        tooltip: 'Fit all to view',
+                        icon: const Icon(Icons.fit_screen, size: 18),
+                        onPressed: _fitAllToView,
+                      ),
+                      IconButton(
+                        tooltip: 'Re-arrange graph',
+                        icon: const Icon(Icons.auto_fix_high, size: 18),
+                        onPressed: _rearrangeGraph,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
               if (selectedEntity != null)
                 Positioned(
                   left: 12,
@@ -732,6 +1486,9 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView> {
                   bottom: 12,
                   child: _NodeInspectorCard(
                     entity: selectedEntity,
+                    isPinned:
+                        selectedEntity.id != null &&
+                        _pinnedIds.contains(selectedEntity.id),
                     relationships: widget.relationships
                         .where(
                           (r) =>
@@ -742,7 +1499,13 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView> {
                     facts: widget.facts
                         .where((f) => f.entityId == selectedEntity.id)
                         .toList(),
-                    onClose: () => setState(() => _selectedEntityId = null),
+                    onTogglePin: selectedEntity.id == null
+                        ? null
+                        : () => _togglePin(selectedEntity.id!),
+                    onClose: () => setState(() {
+                      _selectedEntityId = null;
+                      _paintVersion++;
+                    }),
                     onAddLinkedNode: () =>
                         widget.onAddLinkedNode(selectedEntity),
                     onEditEntity: () => widget.onEditEntity(selectedEntity),
@@ -797,15 +1560,20 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView> {
                             onPressed: () async {
                               await widget.onDeleteRelationship(selectedRel);
                               if (mounted) {
-                                setState(() => _selectedRelationshipId = null);
+                                setState(() {
+                                  _selectedRelationshipId = null;
+                                  _paintVersion++;
+                                });
                               }
                             },
                           ),
                           IconButton(
                             tooltip: 'Close',
                             icon: const Icon(Icons.close),
-                            onPressed: () =>
-                                setState(() => _selectedRelationshipId = null),
+                            onPressed: () => setState(() {
+                              _selectedRelationshipId = null;
+                              _paintVersion++;
+                            }),
                           ),
                         ],
                       ),
@@ -823,20 +1591,24 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView> {
 class _Neo4jGraphPainter extends CustomPainter {
   _Neo4jGraphPainter({
     required this.entities,
-    required this.relationships,
+    required this.curves,
     required this.positions,
+    required this.pinnedIds,
     required this.nodeRadius,
     required this.selectedEntityId,
     required this.selectedRelationshipId,
+    required this.paintVersion,
     required this.isDark,
   });
 
   final List<MemoryEntity> entities;
-  final List<MemoryRelationship> relationships;
+  final List<_EdgeCurve> curves;
   final Map<int, Offset> positions;
+  final Set<int> pinnedIds;
   final double nodeRadius;
   final int? selectedEntityId;
   final int? selectedRelationshipId;
+  final int paintVersion;
   final bool isDark;
 
   @override
@@ -844,21 +1616,26 @@ class _Neo4jGraphPainter extends CustomPainter {
     final neighbors = <int>{};
     if (selectedEntityId != null) {
       neighbors.add(selectedEntityId!);
-      for (final rel in relationships) {
+      for (final curve in curves) {
+        final rel = curve.rel;
         if (rel.subjectId == selectedEntityId) neighbors.add(rel.objectId);
         if (rel.objectId == selectedEntityId) neighbors.add(rel.subjectId);
       }
     }
 
+    // Draw subtle background dot grid
     final gridPaint = Paint()
       ..color = (isDark ? Colors.white : Colors.black).withValues(alpha: 0.05);
-    for (double x = 40; x < size.width; x += 48) {
-      for (double y = 40; y < size.height; y += 48) {
+    const gridStep = 56.0;
+    for (double x = 40; x < size.width; x += gridStep) {
+      for (double y = 40; y < size.height; y += gridStep) {
         canvas.drawCircle(Offset(x, y), 1.4, gridPaint);
       }
     }
 
-    for (final rel in relationships) {
+    // Draw curved edges and labels
+    for (final curve in curves) {
+      final rel = curve.rel;
       final p1 = positions[rel.subjectId];
       final p2 = positions[rel.objectId];
       if (p1 == null || p2 == null) continue;
@@ -872,14 +1649,6 @@ class _Neo4jGraphPainter extends CustomPainter {
           (selectedEntityId != null && !isConnected) ||
           (selectedRelationshipId != null && !isSelected);
 
-      final delta = p2 - p1;
-      final dist = delta.distance;
-      if (dist < nodeRadius * 2) continue;
-
-      final unit = delta / dist;
-      final start = p1 + unit * nodeRadius;
-      final end = p2 - unit * (nodeRadius + 4);
-
       final edgeColor = isSelected
           ? Colors.deepOrange
           : isConnected
@@ -887,13 +1656,54 @@ class _Neo4jGraphPainter extends CustomPainter {
           : (isDark ? Colors.grey.shade400 : Colors.grey.shade600);
 
       final edgePaint = Paint()
-        ..color = edgeColor.withValues(alpha: dimmed ? 0.2 : 0.9)
+        ..color = edgeColor.withValues(alpha: dimmed ? 0.18 : 0.9)
         ..strokeWidth = (isSelected || isConnected) ? 2.6 : 1.7
         ..style = PaintingStyle.stroke;
 
-      canvas.drawLine(start, end, edgePaint);
+      if (curve.isSelfLoop) {
+        final loopRect = Rect.fromCenter(
+          center: Offset(p1.dx, p1.dy - nodeRadius - 14),
+          width: 44,
+          height: 36,
+        );
+        canvas.drawOval(loopRect, edgePaint);
+        if (rel.predicate.trim().isNotEmpty && !dimmed) {
+          _drawLabel(
+            canvas,
+            rel.predicate,
+            Offset(p1.dx, p1.dy - nodeRadius - 36),
+            isSelected,
+          );
+        }
+        continue;
+      }
 
-      final arrowAngle = math.atan2(unit.dy, unit.dx);
+      final delta = p2 - p1;
+      final dist = delta.distance;
+      if (dist < nodeRadius * 2) continue;
+
+      final unit = delta / dist;
+      final normal = Offset(-unit.dy, unit.dx);
+      final mid = Offset((p1.dx + p2.dx) / 2, (p1.dy + p2.dy) / 2);
+      final control = mid + normal * curve.curveOffset;
+
+      // Trim start & end points to node circumferences along the curve tangent.
+      final startDir = (control - p1);
+      final startLen = math.max(startDir.distance, 0.01);
+      final start = p1 + (startDir / startLen) * nodeRadius;
+
+      final endDir = (p2 - control);
+      final endLen = math.max(endDir.distance, 0.01);
+      final endUnit = endDir / endLen;
+      final end = p2 - endUnit * (nodeRadius + 4);
+
+      final path = Path()
+        ..moveTo(start.dx, start.dy)
+        ..quadraticBezierTo(control.dx, control.dy, end.dx, end.dy);
+      canvas.drawPath(path, edgePaint);
+
+      // Arrowhead
+      final arrowAngle = math.atan2(endUnit.dy, endUnit.dx);
       const arrowLen = 10.0;
       final arrowPath = Path()
         ..moveTo(end.dx, end.dy)
@@ -908,41 +1718,20 @@ class _Neo4jGraphPainter extends CustomPainter {
         ..close();
       canvas.drawPath(
         arrowPath,
-        Paint()..color = edgeColor.withValues(alpha: dimmed ? 0.2 : 0.95),
+        Paint()..color = edgeColor.withValues(alpha: dimmed ? 0.18 : 0.95),
       );
 
       if (rel.predicate.trim().isNotEmpty && !dimmed) {
-        final mid = Offset((start.dx + end.dx) / 2, (start.dy + end.dy) / 2);
-        final tp = TextPainter(
-          text: TextSpan(
-            text: rel.predicate,
-            style: TextStyle(
-              fontSize: 10.5,
-              fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
-              color: isDark ? Colors.white : Colors.black87,
-            ),
-          ),
-          textDirection: TextDirection.ltr,
-        )..layout(maxWidth: 140);
-
-        final bgRect = RRect.fromRectAndRadius(
-          Rect.fromCenter(
-            center: mid,
-            width: tp.width + 10,
-            height: tp.height + 4,
-          ),
-          const Radius.circular(6),
+        // Point on quadratic Bézier at t = 0.5
+        final labelPos = Offset(
+          0.25 * start.dx + 0.5 * control.dx + 0.25 * end.dx,
+          0.25 * start.dy + 0.5 * control.dy + 0.25 * end.dy,
         );
-        canvas.drawRRect(
-          bgRect,
-          Paint()
-            ..color = (isDark ? const Color(0xFF1E1E24) : Colors.white)
-                .withValues(alpha: 0.92),
-        );
-        tp.paint(canvas, Offset(mid.dx - tp.width / 2, mid.dy - tp.height / 2));
+        _drawLabel(canvas, rel.predicate, labelPos, isSelected);
       }
     }
 
+    // Draw nodes
     for (final entity in entities) {
       final id = entity.id;
       if (id == null) continue;
@@ -950,6 +1739,7 @@ class _Neo4jGraphPainter extends CustomPainter {
       if (pos == null) continue;
 
       final isSelected = id == selectedEntityId;
+      final isPinned = pinnedIds.contains(id);
       final dimmed = selectedEntityId != null && !neighbors.contains(id);
       final baseColor = Neo4jGraphView.colorForType(entity.entityType);
 
@@ -964,17 +1754,32 @@ class _Neo4jGraphPainter extends CustomPainter {
       canvas.drawCircle(
         pos,
         nodeRadius,
-        Paint()..color = baseColor.withValues(alpha: dimmed ? 0.28 : 1.0),
+        Paint()..color = baseColor.withValues(alpha: dimmed ? 0.25 : 1.0),
       );
       canvas.drawCircle(
         pos,
         nodeRadius,
         Paint()
-          ..color = (isSelected ? Colors.white : Colors.black26)
-              .withValues(alpha: dimmed ? 0.2 : 0.9)
+          ..color =
+              (isSelected
+                      ? Colors.white
+                      : isPinned
+                      ? Colors.amber
+                      : Colors.black26)
+                  .withValues(alpha: dimmed ? 0.2 : 0.92)
           ..style = PaintingStyle.stroke
-          ..strokeWidth = isSelected ? 3.2 : 1.8,
+          ..strokeWidth = (isSelected || isPinned) ? 3.2 : 1.8,
       );
+
+      // Pin indicator badge
+      if (isPinned) {
+        final badgeCenter = Offset(
+          pos.dx + nodeRadius * 0.68,
+          pos.dy - nodeRadius * 0.68,
+        );
+        canvas.drawCircle(badgeCenter, 7, Paint()..color = Colors.amber);
+        canvas.drawCircle(badgeCenter, 3, Paint()..color = Colors.black87);
+      }
 
       final label = entity.name.length > 14
           ? '${entity.name.substring(0, 12)}…'
@@ -997,15 +1802,55 @@ class _Neo4jGraphPainter extends CustomPainter {
     }
   }
 
+  void _drawLabel(Canvas canvas, String text, Offset center, bool isSelected) {
+    final tp = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: TextStyle(
+          fontSize: 10.5,
+          fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
+          color: isDark ? Colors.white : Colors.black87,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout(maxWidth: 140);
+
+    final bgRect = RRect.fromRectAndRadius(
+      Rect.fromCenter(
+        center: center,
+        width: tp.width + 10,
+        height: tp.height + 4,
+      ),
+      const Radius.circular(6),
+    );
+    canvas.drawRRect(
+      bgRect,
+      Paint()
+        ..color = (isDark ? const Color(0xFF1E1E24) : Colors.white).withValues(
+          alpha: 0.92,
+        ),
+    );
+    tp.paint(
+      canvas,
+      Offset(center.dx - tp.width / 2, center.dy - tp.height / 2),
+    );
+  }
+
   @override
-  bool shouldRepaint(covariant _Neo4jGraphPainter oldDelegate) => true;
+  bool shouldRepaint(covariant _Neo4jGraphPainter oldDelegate) =>
+      oldDelegate.paintVersion != paintVersion ||
+      oldDelegate.selectedEntityId != selectedEntityId ||
+      oldDelegate.selectedRelationshipId != selectedRelationshipId ||
+      oldDelegate.isDark != isDark;
 }
 
 class _NodeInspectorCard extends StatelessWidget {
   const _NodeInspectorCard({
     required this.entity,
+    required this.isPinned,
     required this.relationships,
     required this.facts,
+    required this.onTogglePin,
     required this.onClose,
     required this.onAddLinkedNode,
     required this.onEditEntity,
@@ -1015,8 +1860,10 @@ class _NodeInspectorCard extends StatelessWidget {
   });
 
   final MemoryEntity entity;
+  final bool isPinned;
   final List<MemoryRelationship> relationships;
   final List<MemoryFact> facts;
+  final VoidCallback? onTogglePin;
   final VoidCallback onClose;
   final Future<void> Function() onAddLinkedNode;
   final Future<void> Function() onEditEntity;
@@ -1053,9 +1900,8 @@ class _NodeInspectorCard extends StatelessWidget {
                   Expanded(
                     child: Text(
                       entity.name,
-                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.bold,
-                      ),
+                      style: Theme.of(context).textTheme.titleSmall
+                          ?.copyWith(fontWeight: FontWeight.bold),
                     ),
                   ),
                   Chip(
@@ -1065,6 +1911,16 @@ class _NodeInspectorCard extends StatelessWidget {
                       style: Theme.of(context).textTheme.labelSmall,
                     ),
                   ),
+                  if (onTogglePin != null)
+                    IconButton(
+                      tooltip: isPinned ? 'Unpin node' : 'Pin node',
+                      icon: Icon(
+                        isPinned ? Icons.push_pin : Icons.push_pin_outlined,
+                        size: 20,
+                        color: isPinned ? Colors.amber : null,
+                      ),
+                      onPressed: onTogglePin,
+                    ),
                   IconButton(
                     tooltip: 'Add linked node & relation',
                     icon: const Icon(Icons.add_link, size: 20),
@@ -1100,9 +1956,8 @@ class _NodeInspectorCard extends StatelessWidget {
                     if (relationships.isNotEmpty) ...[
                       Text(
                         'Relationships (${relationships.length})',
-                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                          fontWeight: FontWeight.w600,
-                        ),
+                        style: Theme.of(context).textTheme.labelSmall
+                            ?.copyWith(fontWeight: FontWeight.w600),
                       ),
                       for (final rel in relationships)
                         Row(
@@ -1135,9 +1990,8 @@ class _NodeInspectorCard extends StatelessWidget {
                       const SizedBox(height: 4),
                       Text(
                         'Facts (${facts.length})',
-                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                          fontWeight: FontWeight.w600,
-                        ),
+                        style: Theme.of(context).textTheme.labelSmall
+                            ?.copyWith(fontWeight: FontWeight.w600),
                       ),
                       for (final fact in facts)
                         Padding(

@@ -13,12 +13,13 @@ import 'memory/memory_database.dart';
 import 'memory/models.dart';
 import 'memory/notification_service.dart';
 import 'memory/storage_manager.dart';
+import 'memory/background_process_controller.dart';
+import 'widgets/process_ring_icon.dart';
 import 'widgets/knowledge_graph_screen.dart';
 import 'widgets/markdown_response_view.dart';
 import 'widgets/system_usage_gauge.dart';
 
-const String kModelFilename =
-    'Gemma3-1B-IT_multi-prefill-seq_q8_ekv2048.task';
+const String kModelFilename = 'Gemma3-1B-IT_multi-prefill-seq_q8_ekv2048.task';
 const String kModelAssetPath = 'assets/models/$kModelFilename';
 
 bool get _isDesktop {
@@ -147,12 +148,11 @@ class _LocalPromptScreenState extends State<LocalPromptScreen> {
     });
 
     try {
-      await FlutterEdgeAi.initialize(
-        inferenceEngines: [MediaPipeEngine()],
-      );
+      await FlutterEdgeAi.initialize(inferenceEngines: [MediaPipeEngine()]);
 
-      final alreadyInstalled =
-          await FlutterEdgeAi.isModelInstalled(kModelFilename);
+      final alreadyInstalled = await FlutterEdgeAi.isModelInstalled(
+        kModelFilename,
+      );
 
       if (!alreadyInstalled) {
         if (!mounted) return;
@@ -164,15 +164,12 @@ class _LocalPromptScreenState extends State<LocalPromptScreen> {
         await FlutterEdgeAi.installModel(
           modelType: ModelType.gemmaIt,
           fileType: ModelFileType.task,
-        )
-            .fromAsset(kModelAssetPath)
-            .withProgress((progress) {
-              if (!mounted) return;
-              setState(() {
-                _installProgress = progress;
-              });
-            })
-            .install();
+        ).fromAsset(kModelAssetPath).withProgress((progress) {
+          if (!mounted) return;
+          setState(() {
+            _installProgress = progress;
+          });
+        }).install();
       }
 
       if (!mounted) return;
@@ -288,9 +285,8 @@ class _LocalPromptScreenState extends State<LocalPromptScreen> {
         _isProcessingData = false;
         _statusMessage = 'Ready (offline)';
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(report.toSummary())),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(report.toSummary())));
       return report;
     } catch (e) {
       if (!mounted) return null;
@@ -502,10 +498,39 @@ class _LocalPromptScreenState extends State<LocalPromptScreen> {
         actions: [
           const SystemUsageGauge(),
           if (_kgService != null)
-            IconButton(
-              onPressed: _openKnowledgeGraph,
-              tooltip: 'Knowledge Graph & Files',
-              icon: const Icon(Icons.account_tree_outlined),
+            ListenableBuilder(
+              listenable: BackgroundProcessController.instance,
+              builder: (context, _) {
+                final proc = BackgroundProcessController.instance;
+                final activeIcon = switch (proc.kind) {
+                  BackgroundProcessKind.embeddings => Icons.layers_outlined,
+                  BackgroundProcessKind.kgManual => Icons.edit_note,
+                  BackgroundProcessKind.kgLlm => Icons.auto_awesome,
+                  _ => Icons.account_tree_outlined,
+                };
+                final pct = proc.progress != null
+                    ? ' (${(proc.progress! * 100).round()}%)'
+                    : '';
+                return Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 2),
+                  child: ProcessRingIcon(
+                    isActive: proc.isKgOrEmbeddingBusy,
+                    size: 40,
+                    strokeWidth: 2.6,
+                    progress: proc.progress,
+                    tooltip: proc.isKgOrEmbeddingBusy
+                        ? '${proc.statusMessage ?? 'Knowledge & Files processing...'}$pct'
+                        : 'Knowledge Graph & Files',
+                    onPressed: _openKnowledgeGraph,
+                    alternateChild: Icon(
+                      activeIcon,
+                      key: ValueKey(proc.kind),
+                      size: 20,
+                    ),
+                    child: const Icon(Icons.account_tree_outlined, size: 22),
+                  ),
+                );
+              },
             ),
           if (_chat != null && !_isGenerating && !_isProcessingData)
             IconButton(
@@ -527,9 +552,7 @@ class _LocalPromptScreenState extends State<LocalPromptScreen> {
                 progress: _installProgress,
               ),
               const SizedBox(height: 12),
-              Expanded(
-                child: _buildOutputArea(),
-              ),
+              Expanded(child: _buildOutputArea()),
               const SizedBox(height: 12),
               Row(
                 crossAxisAlignment: CrossAxisAlignment.end,
@@ -596,10 +619,7 @@ class _LocalPromptScreenState extends State<LocalPromptScreen> {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(
-                  _errorMessage!,
-                  textAlign: TextAlign.center,
-                ),
+                Text(_errorMessage!, textAlign: TextAlign.center),
                 if (!_isDesktop) ...[
                   const SizedBox(height: 12),
                   FilledButton(
@@ -635,26 +655,17 @@ class _LocalPromptScreenState extends State<LocalPromptScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             if (_lastPrompt.isNotEmpty) ...[
-              Text(
-                'You',
-                style: Theme.of(context).textTheme.labelMedium,
-              ),
+              Text('You', style: Theme.of(context).textTheme.labelMedium),
               const SizedBox(height: 4),
               SelectableText(_lastPrompt),
               const Divider(height: 24),
             ],
-            Text(
-              'Gemma 3 1B',
-              style: Theme.of(context).textTheme.labelMedium,
-            ),
+            Text('Gemma 3 1B', style: Theme.of(context).textTheme.labelMedium),
             const SizedBox(height: 4),
             if (_response.isEmpty && _isGenerating)
               const Text('Thinking...')
             else
-              MarkdownResponseView(
-                text: _response,
-                isStreaming: _isGenerating,
-              ),
+              MarkdownResponseView(text: _response, isStreaming: _isGenerating),
             if (_errorMessage != null) ...[
               const SizedBox(height: 12),
               Text(
@@ -704,10 +715,7 @@ class _StatusBanner extends StatelessWidget {
             ),
           ),
         Expanded(
-          child: Text(
-            text,
-            style: Theme.of(context).textTheme.bodySmall,
-          ),
+          child: Text(text, style: Theme.of(context).textTheme.bodySmall),
         ),
       ],
     );

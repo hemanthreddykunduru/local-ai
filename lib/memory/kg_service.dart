@@ -41,10 +41,7 @@ class GroundedPromptResult {
 /// - Saves into encrypted SQLite (`personal_memory.db`)
 /// - Retrieves relevant KG context for user questions
 class KgService {
-  KgService({
-    required this.storageManager,
-    required this.database,
-  });
+  KgService({required this.storageManager, required this.database});
 
   final MemoryStorageManager storageManager;
   final MemoryDatabase database;
@@ -120,13 +117,21 @@ class KgService {
   /// chunks and extracted sequentially **inside the same LLM thread** so
   /// context carries over between chunks. The thread is reset/closed once all
   /// chunks of this file complete. Deletes the file on success.
-  Future<({int entitiesAdded, int relationshipsAdded, int factsAdded, bool isDuplicate})>
+  Future<
+    ({
+      int entitiesAdded,
+      int relationshipsAdded,
+      int factsAdded,
+      bool isDuplicate,
+    })
+  >
   processSingleFileToKg(
     File file, {
     required Future<String> Function(String extractionPrompt) runLlm,
     LlmSessionRunner? runInFileSession,
     bool Function()? isCancelled,
     void Function(String status)? onStatus,
+    void Function(int current, int total)? onProgress,
   }) async {
     final filename = p.basename(file.path);
     ParsedDataFile? parsed;
@@ -178,6 +183,7 @@ class KgService {
           if (isCancelled?.call() ?? false) {
             return;
           }
+          onProgress?.call(i, chunks.length);
           onStatus?.call(
             'Extracting "$filename" chunk ${i + 1}/${chunks.length} '
             '(same LLM thread)...',
@@ -209,6 +215,7 @@ class KgService {
           totalRels += added.relationshipsAdded;
           totalFacts += added.factsAdded;
           succeededChunks++;
+          onProgress?.call(i + 1, chunks.length);
         }
       }
 
@@ -261,7 +268,8 @@ class KgService {
           createdAt: DateTime.now().toIso8601String(),
         ),
       );
-      if (await file.exists() && file.parent.path != storageManager.failedDir.path) {
+      if (await file.exists() &&
+          file.parent.path != storageManager.failedDir.path) {
         await storageManager.moveToFailed(file);
       }
       await storageManager.appendLog('Failed KG processing $filename: $e');
@@ -277,18 +285,30 @@ class KgService {
   /// Each chunk that is successfully saved to the KG is **automatically deleted
   /// from the `embeddings` table**. Pass [isCancelled] to stop cleanly between
   /// chunks when the user presses Cancel.
-  Future<({int entitiesAdded, int relationshipsAdded, int factsAdded, int processedChunks, bool cancelled, List<String> errors})>
+  Future<
+    ({
+      int entitiesAdded,
+      int relationshipsAdded,
+      int factsAdded,
+      int processedChunks,
+      bool cancelled,
+      List<String> errors,
+    })
+  >
   processEmbeddingChunksToKg(
     List<MemoryEmbedding> chunks, {
     required Future<String> Function(String extractionPrompt) runLlm,
     LlmSessionRunner? runInFileSession,
     bool Function()? isCancelled,
     void Function(String status)? onStatus,
+    void Function(int current, int total)? onProgress,
   }) async {
     var totalEntities = 0;
     var totalRels = 0;
     var totalFacts = 0;
     var processed = 0;
+    var attempted = 0;
+    final totalChunks = chunks.length;
     var cancelled = false;
     final errors = <String>[];
 
@@ -316,6 +336,7 @@ class KgService {
             return;
           }
           final chunk = fileChunks[i];
+          onProgress?.call(attempted, totalChunks);
           onStatus?.call(
             'Extracting chunk ${i + 1}/${fileChunks.length} of ${chunk.filename} '
             '(same LLM thread)...',
@@ -347,6 +368,9 @@ class KgService {
             processed++;
           } catch (e) {
             errors.add('Chunk #${chunk.chunkIndex + 1}: $e');
+          } finally {
+            attempted++;
+            onProgress?.call(attempted, totalChunks);
           }
         }
       }
@@ -373,8 +397,9 @@ class KgService {
   /// Chunks a single encrypted file, computes local offline embeddings, stores
   /// them in the encrypted SQLite `embeddings` table, and **deletes the file**
   /// on success.
-  Future<({int chunksAdded, bool isDuplicate})>
-  processSingleFileToEmbeddings(File file) async {
+  Future<({int chunksAdded, bool isDuplicate})> processSingleFileToEmbeddings(
+    File file,
+  ) async {
     final filename = p.basename(file.path);
     ParsedDataFile? parsed;
     var contentHash = '';
@@ -442,7 +467,8 @@ class KgService {
           createdAt: DateTime.now().toIso8601String(),
         ),
       );
-      if (await file.exists() && file.parent.path != storageManager.failedDir.path) {
+      if (await file.exists() &&
+          file.parent.path != storageManager.failedDir.path) {
         await storageManager.moveToFailed(file);
       }
       await storageManager.appendLog('Failed embedding $filename: $e');
@@ -568,7 +594,8 @@ class KgService {
               .toLowerCase();
       for (final kw in keywords) {
         if (haystack.contains(kw)) {
-          score += (f.attribute.toLowerCase().contains(kw) ||
+          score +=
+              (f.attribute.toLowerCase().contains(kw) ||
                   f.value.toLowerCase().contains(kw))
               ? 3
               : 2;
@@ -588,8 +615,8 @@ class KgService {
           matchedEntities.containsKey(r.objectId)) {
         score += 3;
       }
-      final haystack =
-          '${r.subjectName} ${r.predicate} ${r.objectName}'.toLowerCase();
+      final haystack = '${r.subjectName} ${r.predicate} ${r.objectName}'
+          .toLowerCase();
       for (final kw in keywords) {
         if (haystack.contains(kw)) {
           score += 2;
@@ -614,9 +641,7 @@ class KgService {
         ? embeddingMatches
         : [
             for (final emb in embeddings)
-              if (keywords.any(
-                (kw) => emb.content.toLowerCase().contains(kw),
-              ))
+              if (keywords.any((kw) => emb.content.toLowerCase().contains(kw)))
                 EmbeddingChunkMatch(embedding: emb, score: 0.1),
           ].take(5).toList();
 
@@ -688,22 +713,25 @@ class KgService {
     final kgResult = await queryKnowledgeGraph(userQuestion);
     final keywords = extractKeywords(userQuestion);
     final matchedKnownEntity = kgResult.entities.isNotEmpty;
-    final hasAnySpecificAttributeMiss =
-        _isMissingSpecificAttribute(userQuestion, keywords, kgResult);
+    final hasAnySpecificAttributeMiss = _isMissingSpecificAttribute(
+      userQuestion,
+      keywords,
+      kgResult,
+    );
 
     if (matchedKnownEntity && hasAnySpecificAttributeMiss) {
       return GroundedPromptResult(
         useKnowledgeGraph: true,
         kgResult: kgResult,
         promptForLlm: userQuestion,
-        directFallbackAnswer:
-            'Information not available in memory.',
+        directFallbackAnswer: 'Information not available in memory.',
       );
     }
 
     if (kgResult.hasMatches) {
       final contextBlock = kgResult.buildContextBlock();
-      final prompt = '''
+      final prompt =
+          '''
 Use the Memory Context below to help answer the user's question if it is relevant.
 Do NOT mention file names, event IDs, or internal source tags.
 If the Memory Context is not relevant to the question (for example, a general knowledge question), answer normally using your own knowledge.
