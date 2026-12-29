@@ -8,11 +8,13 @@ import android.os.SystemClock
 import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 
 class MainActivity : FlutterActivity() {
     private val notifChannelName = "agent_local/notifications"
+    private val notifEventsChannelName = "agent_local/notifications_events"
     private val statsChannelName = "agent_local/system_stats"
 
     private var prevCpuTotal: Long = 0L
@@ -69,6 +71,19 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, notifEventsChannelName)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    PersonalNotificationListener.onNotificationCaptured = {
+                        events?.success(true)
+                    }
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    PersonalNotificationListener.onNotificationCaptured = null
+                }
+            })
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, statsChannelName)
             .setMethodCallHandler { call, result ->

@@ -19,6 +19,16 @@ class NotificationCaptureService {
   static const MethodChannel _channel = MethodChannel(
     'agent_local/notifications',
   );
+  static const EventChannel _eventsChannel = EventChannel(
+    'agent_local/notifications_events',
+  );
+
+  /// Emits immediately whenever Android's [PersonalNotificationListener]
+  /// captures a new non-promotional notification (zero polling).
+  Stream<void> get onNotificationReceived {
+    if (!isSupported) return const Stream.empty();
+    return _eventsChannel.receiveBroadcastStream().map((_) {});
+  }
   static const String _enabledAppsPrefKey = 'notification_enabled_app_ids';
   static const String _excludedWordsPrefKey =
       'notification_custom_excluded_words';

@@ -70,7 +70,7 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
   bool _autoEmbedUploads = false;
   bool _autoChunkToKg = false;
   bool _autoSyncNotifications = false;
-  int _lastKnownFileCount = 0;
+  StreamSubscription<void>? _notifEventSub;
   double? _processingProgress;
   String? _activeProcessTab; // 'files' or 'embeddings'
   bool _notifPermissionGranted = false;
@@ -83,7 +83,6 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
   List<String> _excludedWords = const [];
   List<ExclusionRule> _exclusionRules = const [];
   final TextEditingController _excludedWordController = TextEditingController();
-  Timer? _liveNotifTimer;
 
   @override
   void initState() {
@@ -94,12 +93,15 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
     );
     _loadPrefsAndNotifStatus();
     _loadAll();
-    // Poll every 4 seconds while this screen is open so new WhatsApp/SMS/Gmail/
-    // Instagram notifications appear live in the Files list.
-    _liveNotifTimer = Timer.periodic(
-      const Duration(seconds: 4),
-      (_) => _syncNotificationsSilent(),
-    );
+    // Event-driven listener: fires instantly when Android captures a new
+    // notification (zero idle polling).
+    _notifEventSub = widget.notificationService?.onNotificationReceived.listen((
+      _,
+    ) {
+      if (_autoSyncNotifications) {
+        unawaited(_syncNotificationsSilent());
+      }
+    });
   }
 
   void _syncFromBackgroundController() {
@@ -131,7 +133,7 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
     BackgroundProcessController.instance.removeListener(
       _syncFromBackgroundController,
     );
-    _liveNotifTimer?.cancel();
+    _notifEventSub?.cancel();
     _excludedWordController.dispose();
     super.dispose();
   }
@@ -196,7 +198,6 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
     if (!mounted) return;
     setState(() {
       _autoSyncNotifications = value;
-      _lastKnownFileCount = _pendingFiles.length;
     });
     if (value && _notifPermissionGranted && !_isProcessing) {
       await _syncNotifications();
@@ -370,30 +371,16 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
         storage.listFailedFiles(),
       ]);
       if (!mounted) return;
-      final nextPending = results[5] as List<File>;
-      final prevCount = _lastKnownFileCount;
-      final newCount = nextPending.length;
-      final shouldAutoSync =
-          _autoSyncNotifications &&
-          _notifPermissionGranted &&
-          !_isProcessing &&
-          prevCount > 0 &&
-          newCount > prevCount;
-      _lastKnownFileCount = newCount;
-
       setState(() {
         _entities = results[0] as List<MemoryEntity>;
         _relationships = results[1] as List<MemoryRelationship>;
         _facts = results[2] as List<MemoryFact>;
         _embeddings = results[3] as List<MemoryEmbedding>;
         _sources = results[4] as List<MemorySource>;
-        _pendingFiles = nextPending;
+        _pendingFiles = results[5] as List<File>;
         _failedFiles = results[6] as List<File>;
         _isLoading = false;
       });
-      if (shouldAutoSync) {
-        unawaited(_syncNotificationsSilent());
-      }
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -443,8 +430,9 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
     required String title,
     required String subtitle,
     required String text,
+    String? source,
   }) async {
-    final initial = KnowledgeExtractor.extractWithRules(text);
+    final initial = KnowledgeExtractor.extractWithRules(text, source: source);
     final entities = List<ExtractedEntity>.from(initial.entities);
     final rels = List<ExtractedRelationship>.from(initial.relationships);
 
@@ -766,6 +754,7 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
       title: 'Manual KG ($filename)',
       subtitle: 'Auto-detected from file • Edit, remove, or add items',
       text: body,
+      source: source,
     );
     if (knowledge == null) return;
 
@@ -2377,6 +2366,7 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
       subtitle:
           '${chunks.length} chunk(s) • $timestamp • Edit, remove, or add items',
       text: content,
+      source: first.sourceName,
     );
     if (knowledge == null) return;
 
@@ -2942,7 +2932,7 @@ class _KnowledgeGraphScreenState extends State<KnowledgeGraphScreen> {
               subtitle: Text(
                 _notifPermissionGranted
                     ? (_autoSyncNotifications
-                          ? 'Auto-sync ON ($_lastKnownFileCount files)'
+                          ? 'Auto-sync ON (instant event listener)'
                           : 'Active — manual sync only')
                     : 'Grant access to capture notifications',
               ),

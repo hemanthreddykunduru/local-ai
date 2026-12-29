@@ -42,9 +42,15 @@ class KnowledgeExtractor {
   static String buildExtractionPrompt(ParsedDataFile file) {
     return '''
 Task: Extract ONLY explicit entities, relationships, and facts directly stated in the Text.
-Do NOT guess, invent, or include pronouns (he, she, it, they) or generic words.
-Keep entity names short (1-4 words). Keep predicates short (1-3 words, e.g. "works on", "reports to", "deadline is", "nickname of").
-IMPORTANT: If a message header/sender uses a nickname or saved contact name and the message/reply addresses or mentions a real name (e.g., sender "Chintu" and reply says "Hi Rahul"), link them with: {"subject": "Chintu", "predicate": "nickname of", "object": "Rahul"}.
+Do NOT guess, invent, or include generic words.
+Keep entity names short (1-4 words). Keep predicates short (1-3 words, e.g. "works on", "reports to", "deadline is", "studied at", "mother of", "nickname of").
+IMPORTANT OWNER / RECIPIENT RULE:
+- Incoming messages, emails, and notifications are addressed TO the device owner ("Me").
+- If a message/email comes from a sender (e.g. "Mom", "Dad", "Alice") and says "you", "your", or "son"/"daughter" to the recipient, represent the recipient as "Me" (or their real name if explicitly stated in the text) so everything stays connected in one graph.
+- Example: If Mom texts "Hey son you studied in Osmania University", extract:
+  {"subject": "Mom", "predicate": "mother of", "object": "Me"},
+  {"subject": "Me", "predicate": "studied at", "object": "Osmania University"}.
+- If a message header/sender uses a nickname or saved contact name and the message/reply addresses or mentions a real name (e.g., sender "Chintu" and reply says "Hi Rahul"), link them with: {"subject": "Chintu", "predicate": "nickname of", "object": "Rahul"}.
 Output ONLY valid JSON matching this schema:
 
 Example:
@@ -67,6 +73,7 @@ JSON:
 }
 
 Now extract from:
+Sender/Source: "${file.source.replaceAll('"', "'")}"
 Text: "${file.body.replaceAll('"', "'")}"
 JSON:
 ''';
@@ -191,7 +198,7 @@ JSON:
   /// relationships, and facts directly from [text] without calling an LLM.
   /// Used to pre-populate the Manual KG review dialog so the user can edit,
   /// remove, or add items before saving.
-  static ExtractedKnowledge extractWithRules(String text) {
+  static ExtractedKnowledge extractWithRules(String text, {String? source}) {
     final entities = <ExtractedEntity>[];
     final seenEntities = <String>{};
 
@@ -256,9 +263,9 @@ JSON:
       addEntity(phrase, type);
     }
 
-    // 4. Key-value lines like "Name: Rahul", "City: Hyderabad"
+    // 4. Key-value lines like "From: Rahul", "Subject: Birthday Invitation", "City: Hyderabad"
     final kvRe = RegExp(
-      r'^([A-Za-z][A-Za-z\s]{1,22}):\s*([^\n]{2,48})$',
+      r'^([A-Za-z][A-Za-z\s]{1,22}):\s*([^\n]{2,64})$',
       multiLine: true,
     );
     final relationships = <ExtractedRelationship>[];
@@ -281,12 +288,55 @@ JSON:
       }
     }
 
+    String? detectedSender;
+    String? detectedEvent;
+    final eventHintRe = RegExp(
+      r'\b(birthday|invitation|invite|party|meeting|wedding|event|anniversary|dinner|lunch)\b',
+      caseSensitive: false,
+    );
+    final genericSources = {
+      'manual input', 'manual kg', 'gmail', 'email', 'whatsapp', 'sms',
+      'instagram', 'notification', 'unknown', 'app',
+    };
+
+    if (source != null) {
+      final cleanSrc = source.trim();
+      if (cleanSrc.length >= 2 &&
+          !genericSources.contains(cleanSrc.toLowerCase())) {
+        detectedSender = cleanSrc;
+        addEntity(cleanSrc, 'person');
+        addEntity('Me', 'person');
+        addRel(cleanSrc, 'messaged', 'Me');
+      }
+    }
+
     for (final m in kvRe.allMatches(text)) {
       final k = m.group(1)!.trim();
       final v = m.group(2)!.trim();
-      if (k.toLowerCase() == 'source' ||
-          k.toLowerCase() == 'event' ||
-          k.toLowerCase() == 'timestamp') {
+      final kLow = k.toLowerCase();
+      if (kLow == 'source' || kLow == 'event' || kLow == 'timestamp') {
+        continue;
+      }
+      if (kLow == 'from' || kLow == 'sender') {
+        detectedSender = v;
+        addEntity(v, 'person');
+        addEntity('Me', 'person');
+        addRel(v, 'sent email to', 'Me');
+        continue;
+      }
+      if (kLow == 'subject' || kLow == 'title') {
+        if (eventHintRe.hasMatch(v)) {
+          detectedEvent = v;
+          addEntity(v, 'event');
+          addEntity('Me', 'person');
+          if (detectedSender != null) {
+            addRel(detectedSender, 'invited Me to', v);
+          } else {
+            addRel('Me', 'invited to', v);
+          }
+        } else {
+          addEntity(v, 'topic');
+        }
         continue;
       }
       addEntity(k, 'concept');
@@ -294,37 +344,84 @@ JSON:
       addRel(k, 'is', v);
     }
 
+    // Link detected dates to detected birthday/invitation event.
+    if (detectedEvent == null &&
+        RegExp(r'\bbirthday\b', caseSensitive: false).hasMatch(text)) {
+      detectedEvent = 'Birthday Invitation';
+      addEntity(detectedEvent, 'event');
+      if (detectedSender != null) {
+        addRel(detectedSender, 'invited Me to', detectedEvent);
+      }
+    }
+    if (detectedEvent != null) {
+      for (final e in entities.where((e) => e.type == 'date').toList()) {
+        addRel(detectedEvent, 'on date', e.name);
+      }
+    }
+
     // 5. Simple verb-phrase triples within sentences
     const predicates = [
-      'works on', 'works at', 'lives in', 'located in', 'belongs to',
-      'reports to', 'created by', 'built by', 'managed by', 'owned by',
-      'launched on', 'launches on', 'started on', 'deadline is', 'depends on',
-      'part of', 'member of', 'friend of', 'married to', 'studied at',
-      'uses', 'builds', 'creates', 'owns', 'leads', 'manages', 'knows',
-      'likes', 'wants', 'needs', 'has', 'is',
+      'works on', 'works at', 'worked at', 'lives in', 'lived in',
+      'located in', 'belongs to', 'reports to', 'created by', 'built by',
+      'managed by', 'owned by', 'launched on', 'launches on', 'started on',
+      'deadline is', 'depends on', 'graduated from', 'studied at', 'studied in',
+      'went to', 'visited', 'been to', 'bought', 'part of', 'member of',
+      'friend of', 'married to', 'uses', 'builds', 'creates', 'owns', 'leads',
+      'manages', 'knows', 'likes', 'wants', 'needs', 'has', 'is',
     ];
-    final sentences = text.split(RegExp(r'[\n.!?]+'));
-    for (final rawSentence in sentences) {
-      final sentence = rawSentence.trim();
-      if (sentence.length < 6) continue;
-      final lower = sentence.toLowerCase();
+    const ownerPronouns = {'you', 'your', 'yourself', 'i', 'me', 'my', 'son', 'daughter'};
+    String normalizeSubject(String raw) {
+      final clean = raw.trim().replaceAll(RegExp(r'''^["'\(\[]+|["'\)\],.:;!?]+$'''), '').trim();
+      final lower = clean.toLowerCase();
+      if (ownerPronouns.contains(lower)) return 'Me';
+      return clean;
+    }
+
+    // Split on punctuation as well as common conversational connectors.
+    final clauses = text.split(RegExp(r'[\n.!?]+|\b(?:right|and then|also|on that|that day)\b', caseSensitive: false));
+    for (final rawClause in clauses) {
+      final clause = rawClause.trim();
+      if (clause.length < 6) continue;
+      final lower = clause.toLowerCase();
+
+      // Detect family sender/mentions to link to Me.
+      if (RegExp(r'\b(mom|mother|amma)\b', caseSensitive: false).hasMatch(clause)) {
+        addEntity('Mom', 'person');
+        addEntity('Me', 'person');
+        addRel('Mom', 'mother of', 'Me');
+      } else if (RegExp(r'\b(dad|father|nanna|papa)\b', caseSensitive: false).hasMatch(clause)) {
+        addEntity('Dad', 'person');
+        addEntity('Me', 'person');
+        addRel('Dad', 'father of', 'Me');
+      }
 
       var matchedVerb = false;
       for (final pred in predicates) {
         final idx = lower.indexOf(' $pred ');
-        if (idx <= 1) continue;
-        final left = sentence.substring(0, idx).trim();
-        final right = sentence.substring(idx + pred.length + 2).trim();
+        if (idx <= 0) continue;
+        final left = clause.substring(0, idx).trim();
+        final right = clause.substring(idx + pred.length + 2).trim();
         final leftParts = left.split(RegExp(r'\s+'));
         final rightParts = right.split(RegExp(r'\s+'));
-        final subj = leftParts.length > 3
-            ? leftParts.sublist(leftParts.length - 3).join(' ')
-            : left;
-        final obj = rightParts.length > 3
-            ? rightParts.sublist(0, 3).join(' ')
-            : right;
+        final rawSubj = leftParts.last;
+        final subj = normalizeSubject(
+          ownerPronouns.contains(rawSubj.toLowerCase())
+              ? rawSubj
+              : (leftParts.length > 3
+                    ? leftParts.sublist(leftParts.length - 3).join(' ')
+                    : left),
+        );
+        // Stop object at next question/connector word if present.
+        final stopObj = {'have', 'has', 'did', 'do', 'does', 'you', 'right', 'and', 'but', 'so', 'then'};
+        final objWords = <String>[];
+        for (final w in rightParts) {
+          if (objWords.isNotEmpty && stopObj.contains(w.toLowerCase())) break;
+          objWords.add(w);
+          if (objWords.length >= 4) break;
+        }
+        final obj = objWords.join(' ').trim();
         if (subj.length >= 2 && obj.length >= 2) {
-          addEntity(subj, 'concept');
+          addEntity(subj, subj == 'Me' ? 'person' : 'concept');
           addEntity(obj, 'concept');
           addRel(subj, pred, obj);
           matchedVerb = true;
@@ -332,7 +429,7 @@ JSON:
         }
       }
 
-      // If no verb matched, link entities mentioned in the same sentence
+      // If no verb matched, link entities mentioned in the same clause
       if (!matchedVerb) {
         final present = entities
             .where((e) => lower.contains(e.name.toLowerCase()))

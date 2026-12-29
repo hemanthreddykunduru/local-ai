@@ -1177,8 +1177,23 @@ class _Neo4jGraphViewState extends State<Neo4jGraphView>
     }
 
     final colorScheme = Theme.of(context).colorScheme;
-    final types = widget.entities.map((e) => e.entityType).toSet().toList()
-      ..sort();
+    final connectedIds = _showIsolatedNodes
+        ? null
+        : <int>{
+            for (final r in widget.relationships) ...[r.subjectId, r.objectId],
+          };
+    final visibleTypeSet = <String>{
+      for (final e in widget.entities)
+        if (e.id != null &&
+            _positions.containsKey(e.id) &&
+            (connectedIds == null || connectedIds.contains(e.id)) &&
+            e.entityType.trim().isNotEmpty)
+          e.entityType,
+      for (final e in widget.entities)
+        if (_selectedTypeFilters.contains(e.entityType.toLowerCase()))
+          e.entityType,
+    };
+    final types = visibleTypeSet.toList()..sort();
     final filtered = _filteredGraph();
     final curves = _buildEdgeCurves(filtered.relationships);
     final selectedEntity = _selectedEntity;

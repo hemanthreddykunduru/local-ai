@@ -4,6 +4,8 @@ import android.app.Notification
 import android.content.Context
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import org.json.JSONArray
@@ -182,6 +184,11 @@ class PersonalNotificationListener : NotificationListenerService() {
     companion object {
         private const val QUEUE_FILE = "captured_notifications.jsonl"
         private val fileLock = Any()
+        private val mainHandler = Handler(Looper.getMainLooper())
+
+        /** Optional listener invoked on the main thread whenever a new notification is queued. */
+        @Volatile
+        var onNotificationCaptured: (() -> Unit)? = null
 
         private fun queueFile(context: Context): File = File(context.filesDir, QUEUE_FILE)
 
@@ -191,6 +198,9 @@ class PersonalNotificationListener : NotificationListenerService() {
                     queueFile(context).appendText(record.toString() + "\n")
                 } catch (_: Exception) {
                 }
+            }
+            mainHandler.post {
+                onNotificationCaptured?.invoke()
             }
         }
 
