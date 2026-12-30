@@ -1,10 +1,12 @@
 <div align="center">
 
-## 🚀 Complete Source Code
+## 🚀 Complete Source Code & Android App
 
-[![Typing SVG](https://readme-typing-svg.demolab.com?font=Fira+Code&size=22&pause=1000&color=FC6D26&center=true&vCenter=true&width=500&lines=Explore+the+Complete+Source+Code;Access+the+Local+AI+Repository)](https://gitlab.com/devarts-group/local-ai)
+[![Typing SVG](https://readme-typing-svg.demolab.com?font=Fira+Code&size=22&pause=1000&color=FC6D26&center=true&vCenter=true&width=600&lines=Explore+the+Complete+Source+Code;Download+the+Android+Application;Access+the+Local+AI+Repository)](https://gitlab.com/hemanthreddykunduru0701/local-ai)
 
-[![View Source Code](https://img.shields.io/badge/View%20The%20Complete%20Source%20Code-GitLab-FC6D26?style=for-the-badge&logo=gitlab&logoColor=white)](https://gitlab.com/devarts-group/local-ai)
+[![View Source Code](https://img.shields.io/badge/View%20Source%20Code-GitLab-FC6D26?style=for-the-badge&logo=gitlab&logoColor=white)](https://gitlab.com/hemanthreddykunduru0701/local-ai)
+
+[![Download Android App](https://img.shields.io/badge/Download%20Android%20App-APK-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://gitlab.com/hemanthreddykunduru0701/local-ai/-/raw/main/build/app/outputs/apk/release/app-release.apk)
 
 </div>
 
